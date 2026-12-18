@@ -2,6 +2,7 @@
 
 **面向端侧 AI Agent（Mac、iOS、Android）的无向量、前缀 KV Cache 原生分层记忆引擎**
 
+[![CI](https://github.com/harlliu/HaroMemory/actions/workflows/ci.yml/badge.svg)](https://github.com/harlliu/HaroMemory/actions/workflows/ci.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](./LICENSE)
 [![Patent Pending](https://img.shields.io/badge/Patent-CN2026120425789-green.svg)](./NOTICE.md)
 [![Rust](https://img.shields.io/badge/Rust-Core_%2B_UniFFI-orange.svg)](#架构设计)

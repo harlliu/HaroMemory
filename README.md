@@ -2,6 +2,7 @@
 
 **Vectorless, Prefix-KV-Cached Hierarchical Memory Engine for On-Device AI Agents (Mac, iOS, Android)**
 
+[![CI](https://github.com/harlliu/HaroMemory/actions/workflows/ci.yml/badge.svg)](https://github.com/harlliu/HaroMemory/actions/workflows/ci.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](./LICENSE)
 [![Patent Pending](https://img.shields.io/badge/Patent-CN2026120425789-green.svg)](./NOTICE.md)
 [![Rust](https://img.shields.io/badge/Rust-Core_%2B_UniFFI-orange.svg)](#architecture)
