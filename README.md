@@ -4,6 +4,7 @@
 
 [![CI](https://github.com/harlliu/HaroMemory/actions/workflows/ci.yml/badge.svg)](https://github.com/harlliu/HaroMemory/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/harlliu/HaroMemory)](https://github.com/harlliu/HaroMemory/releases)
+[![Glama MCP Server](https://glama.ai/mcp/servers/harlliu/HaroMemory/badges/score.svg)](https://glama.ai/mcp/servers/harlliu/HaroMemory)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](./LICENSE)
 [![Patent Pending](https://img.shields.io/badge/Patent-CN2026120425789-green.svg)](./NOTICE.md)
 [![Rust](https://img.shields.io/badge/Rust-Core_%2B_UniFFI-orange.svg)](#architecture)
@@ -227,6 +228,8 @@ Then register `haro-mcp` in Claude Code / Cursor / your MCP client with zero ext
 ```
 
 Exposed MCP tools (7): `haro_remember`, `haro_remember_structured`, `haro_recall`, `haro_update`, `haro_forget`, `haro_stats`, `haro_compact`.
+
+You can also browse `haro-mcp`'s tools, quality score, and test it with [MCP Inspector](https://glama.ai/mcp/inspector) on the [Glama MCP Server listing](https://glama.ai/mcp/servers/harlliu/HaroMemory).
 
 ---
 

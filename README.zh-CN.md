@@ -4,6 +4,7 @@
 
 [![CI](https://github.com/harlliu/HaroMemory/actions/workflows/ci.yml/badge.svg)](https://github.com/harlliu/HaroMemory/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/harlliu/HaroMemory)](https://github.com/harlliu/HaroMemory/releases)
+[![Glama MCP Server](https://glama.ai/mcp/servers/harlliu/HaroMemory/badges/score.svg)](https://glama.ai/mcp/servers/harlliu/HaroMemory)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](./LICENSE)
 [![Patent Pending](https://img.shields.io/badge/Patent-CN2026120425789-green.svg)](./NOTICE.md)
 [![Rust](https://img.shields.io/badge/Rust-Core_%2B_UniFFI-orange.svg)](#架构设计)
@@ -227,6 +228,8 @@ cargo build --release -p haro-mem-mcp
 ```
 
 对外暴露 7 个 MCP 工具：`haro_remember`、`haro_remember_structured`、`haro_recall`、`haro_update`、`haro_forget`、`haro_stats`、`haro_compact`。
+
+也可以在 [Glama MCP Server 页面](https://glama.ai/mcp/servers/harlliu/HaroMemory) 浏览 `haro-mcp` 的工具列表与评分，并通过 [MCP Inspector](https://glama.ai/mcp/inspector) 在线测试。
 
 ---
 
