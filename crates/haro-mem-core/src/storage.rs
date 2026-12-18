@@ -1,0 +1,2300 @@
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+
+fn unix_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Cross-platform user home directory lookup (`HOME` on Unix/Git Bash, `USERPROFILE` or
+/// `HOMEDRIVE`+`HOMEPATH` on Windows).
+pub fn user_home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("USERPROFILE")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        })
+        .or_else(|| {
+            let drive = std::env::var_os("HOMEDRIVE").filter(|v| !v.is_empty())?;
+            let path = std::env::var_os("HOMEPATH").filter(|v| !v.is_empty())?;
+            let mut full = drive;
+            full.push(path);
+            Some(PathBuf::from(full))
+        })
+}
+
+/// Cross-platform `~` path expansion supporting both `/` and `\` separators and emitting native
+/// path components (e.g. `"~/.haro/memory.db"` -> `C:\Users\Alice\.haro\memory.db` on Windows).
+pub fn expand_tilde_with_home(raw: &str, home: Option<&Path>) -> PathBuf {
+    if raw == "~" {
+        if let Some(h) = home {
+            return h.to_path_buf();
+        }
+    }
+    if let Some(rest) = raw
+        .strip_prefix("~/")
+        .or_else(|| raw.strip_prefix("~\\"))
+    {
+        if let Some(h) = home {
+            let mut out = h.to_path_buf();
+            for seg in rest.split(['/', '\\']).filter(|s| !s.is_empty()) {
+                out.push(seg);
+            }
+            return out;
+        }
+    }
+    PathBuf::from(raw)
+}
+
+/// Expand leading `~` in any path using the current user's home directory.
+/// Paths that do not start with `~` are returned untouched (preserving non-UTF-8 Unix paths).
+pub fn expand_user_path(path: &Path) -> PathBuf {
+    let Some(raw) = path.to_str() else {
+        return path.to_path_buf();
+    };
+    if raw != "~" && !raw.starts_with("~/") && !raw.starts_with("~\\") {
+        return path.to_path_buf();
+    }
+    let home = user_home_dir();
+    expand_tilde_with_home(raw, home.as_deref())
+}
+
+use crate::error::{HaroError, Result};
+use crate::sync::{deterministic_legacy_uuid, generate_uuid_v7};
+use crate::tokenizer::estimate_tokens;
+use crate::types::{
+    BlockKind, BlockMetadata, BlockStatus, CompactionReport, EngineStats, KeywordEntry,
+    MemoryRecord, MemoryStatus, StorageTier,
+};
+
+/// Single-file embedded SQLite store implementing the three-layer memory model:
+/// 1. Detail layer (`memories.detail_content`)
+/// 2. Summary layer (`memories.summary_content` partitioned into sealed/active blocks)
+/// 3. Keyword index layer (`keywords` strictly append-only `seq_no` + `memory_keywords` inverted index)
+///
+/// Plus sliding-window hit-rate tracking (`query_events`, `block_hits`) and distillation feedback logs.
+pub struct MemoryStore {
+    conn: Mutex<Connection>,
+}
+
+impl MemoryStore {
+    pub fn open<P: AsRef<Path>>(path: P) -> Result<Self> {
+        let expanded = expand_user_path(path.as_ref());
+        if let Some(parent) = expanded.parent() {
+            if !parent.as_os_str().is_empty() && !parent.exists() {
+                std::fs::create_dir_all(parent).map_err(|e| {
+                    HaroError::Config(format!(
+                        "failed to create db directory {}: {e}",
+                        parent.display()
+                    ))
+                })?;
+            }
+        }
+        let conn = Connection::open(&expanded)?;
+        Self::init_conn(conn)
+    }
+
+    pub fn open_in_memory() -> Result<Self> {
+        let conn = Connection::open_in_memory()?;
+        Self::init_conn(conn)
+    }
+
+    fn lock_conn(&self) -> MutexGuard<'_, Connection> {
+        self.conn.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn init_conn(mut conn: Connection) -> Result<Self> {
+        // Set busy_timeout FIRST so enabling WAL mode waits cleanly instead of failing with SQLITE_BUSY!
+        conn.execute_batch(
+            "
+            PRAGMA busy_timeout = 5000;
+            PRAGMA journal_mode = WAL;
+            PRAGMA synchronous = NORMAL;
+            PRAGMA foreign_keys = ON;
+
+            CREATE TABLE IF NOT EXISTS blocks (
+                block_id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                namespace        TEXT NOT NULL,
+                kind             TEXT NOT NULL, -- 'keyword' | 'summary'
+                status           TEXT NOT NULL, -- 'active' | 'sealed'
+                total_tokens     INTEGER NOT NULL DEFAULT 0,
+                created_at       INTEGER NOT NULL,
+                kv_model_version TEXT NOT NULL,
+                kv_tier          TEXT NOT NULL DEFAULT 'host_ram'
+            );
+            CREATE INDEX IF NOT EXISTS idx_blocks_ns_kind_status
+                ON blocks(namespace, kind, status, block_id);
+
+            CREATE TABLE IF NOT EXISTS memories (
+                id               INTEGER PRIMARY KEY AUTOINCREMENT,
+                uuid             TEXT,
+                namespace        TEXT NOT NULL,
+                domain_id        TEXT, -- Reserved MoE-style domain routing key (NULL by default)
+                detail_content   TEXT NOT NULL,
+                detail_tokens    INTEGER NOT NULL,
+                summary_content  TEXT NOT NULL,
+                summary_tokens   INTEGER NOT NULL,
+                summary_block_id INTEGER NOT NULL,
+                source_id        TEXT,
+                event_time       TEXT,
+                status           TEXT NOT NULL DEFAULT 'active', -- 'active' | 'deleted' | 'superseded'
+                access_count     INTEGER NOT NULL DEFAULT 0,
+                created_at       INTEGER NOT NULL,
+                updated_at       INTEGER NOT NULL,
+                FOREIGN KEY(summary_block_id) REFERENCES blocks(block_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_memories_ns_status
+                ON memories(namespace, status);
+            CREATE INDEX IF NOT EXISTS idx_memories_block
+                ON memories(summary_block_id, id);
+
+            -- Reserved MoE-style domain routing catalog defining the semantic coverage scope of each `domain_id`.
+            CREATE TABLE IF NOT EXISTS domain_routes (
+                namespace        TEXT NOT NULL DEFAULT 'default',
+                domain_id        TEXT NOT NULL,
+                name             TEXT NOT NULL,
+                scope_desc       TEXT NOT NULL,
+                scope_keywords   TEXT,
+                priority         INTEGER NOT NULL DEFAULT 0,
+                status           TEXT NOT NULL DEFAULT 'active', -- 'active' | 'archived'
+                created_at       INTEGER NOT NULL,
+                updated_at       INTEGER NOT NULL,
+                PRIMARY KEY(namespace, domain_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_domain_routes_ns_status
+                ON domain_routes(namespace, status, priority DESC);
+
+            CREATE TABLE IF NOT EXISTS keywords (
+                kw_id            INTEGER PRIMARY KEY AUTOINCREMENT,
+                namespace        TEXT NOT NULL,
+                text             TEXT NOT NULL,
+                norm_text        TEXT NOT NULL,
+                seq_no           INTEGER NOT NULL,
+                block_id         INTEGER NOT NULL,
+                active_ref_count INTEGER NOT NULL DEFAULT 1,
+                UNIQUE(namespace, norm_text),
+                FOREIGN KEY(block_id) REFERENCES blocks(block_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_keywords_ns_block_seq
+                ON keywords(namespace, block_id, seq_no);
+
+            CREATE TABLE IF NOT EXISTS memory_keywords (
+                memory_id        INTEGER NOT NULL,
+                kw_id            INTEGER NOT NULL,
+                PRIMARY KEY(memory_id, kw_id),
+                FOREIGN KEY(memory_id) REFERENCES memories(id) ON DELETE CASCADE,
+                FOREIGN KEY(kw_id) REFERENCES keywords(kw_id) ON DELETE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS idx_mk_kw ON memory_keywords(kw_id);
+
+            CREATE TABLE IF NOT EXISTS query_events (
+                query_id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                namespace        TEXT NOT NULL,
+                created_at       INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_qe_ns ON query_events(namespace, query_id);
+
+            CREATE TABLE IF NOT EXISTS block_hits (
+                query_id         INTEGER NOT NULL,
+                namespace        TEXT NOT NULL,
+                block_id         INTEGER NOT NULL,
+                hit_count        INTEGER NOT NULL DEFAULT 1,
+                PRIMARY KEY(query_id, block_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_bh_ns_block ON block_hits(namespace, block_id, query_id);
+
+            CREATE TABLE IF NOT EXISTS feedback_samples (
+                id               INTEGER PRIMARY KEY AUTOINCREMENT,
+                namespace        TEXT NOT NULL,
+                query_text       TEXT NOT NULL,
+                target_keywords  TEXT NOT NULL,
+                memory_id        INTEGER NOT NULL,
+                adopted          INTEGER NOT NULL,
+                created_at       INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS sync_meta (
+                key              TEXT PRIMARY KEY,
+                value            TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS sync_cursors (
+                file_rel_path    TEXT PRIMARY KEY,
+                byte_offset      INTEGER NOT NULL DEFAULT 0,
+                updated_at       INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS sync_exported_uuids (
+                namespace        TEXT NOT NULL,
+                uuid             TEXT NOT NULL,
+                PRIMARY KEY(namespace, uuid)
+            );
+
+            CREATE TABLE IF NOT EXISTS sync_exported_tombstones (
+                namespace        TEXT NOT NULL,
+                uuid             TEXT NOT NULL,
+                PRIMARY KEY(namespace, uuid)
+            );
+
+            CREATE TABLE IF NOT EXISTS sync_pending_tombstones (
+                namespace        TEXT NOT NULL,
+                target_uuid      TEXT NOT NULL,
+                status           TEXT NOT NULL,
+                ts               INTEGER NOT NULL,
+                PRIMARY KEY(namespace, target_uuid)
+            );
+            ",
+        )?;
+        // Forward-compatible migration for existing databases created before source_id / event_time / uuid / domain_id
+        for alter_sql in [
+            "ALTER TABLE memories ADD COLUMN source_id TEXT",
+            "ALTER TABLE memories ADD COLUMN event_time TEXT",
+            "ALTER TABLE memories ADD COLUMN uuid TEXT",
+            "ALTER TABLE memories ADD COLUMN domain_id TEXT",
+        ] {
+            match conn.execute(alter_sql, []) {
+                Ok(_) => {}
+                Err(e) if e.to_string().contains("duplicate column name") => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_memories_source ON memories(namespace, source_id)",
+            [],
+        )?;
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_memories_ns_domain ON memories(namespace, domain_id, status)",
+            [],
+        )?;
+
+        // Backfill missing UUIDs atomically in an IMMEDIATE transaction so identical pre-sync DB copies
+        // on two devices produce identical UUIDs and merge cleanly with zero duplicates!
+        {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let missing_uuids: Vec<(i64, String, i64, String)> = {
+                let mut stmt = tx.prepare(
+                    "SELECT id, namespace, created_at, detail_content
+                     FROM memories
+                     WHERE uuid IS NULL OR uuid = ''",
+                )?;
+                let rows = stmt
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                rows
+            };
+            if !missing_uuids.is_empty() {
+                let mut seen_ns_uuid: HashSet<(String, String)> = {
+                    let mut stmt = tx.prepare(
+                        "SELECT namespace, uuid FROM memories WHERE uuid IS NOT NULL AND uuid != ''",
+                    )?;
+                    let rows = stmt
+                        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                        .collect::<std::result::Result<Vec<_>, _>>()?;
+                    rows.into_iter().collect()
+                };
+                for (id, ns, created_at, detail) in missing_uuids {
+                    let mut u = deterministic_legacy_uuid(&ns, created_at, &detail);
+                    let mut salt = id;
+                    while !seen_ns_uuid.insert((ns.clone(), u.clone())) {
+                        u = deterministic_legacy_uuid(&ns, created_at.wrapping_add(salt), &detail);
+                        salt = salt.wrapping_add(1);
+                    }
+                    tx.execute(
+                        "UPDATE memories SET uuid = ?1 WHERE id = ?2",
+                        params![u, id],
+                    )?;
+                }
+            }
+            tx.commit()?;
+        }
+
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_memories_ns_uuid ON memories(namespace, uuid)",
+            [],
+        )?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    fn normalize_kw(s: &str) -> String {
+        s.trim().to_lowercase()
+    }
+
+    fn get_or_create_active_block(
+        tx: &rusqlite::Transaction<'_>,
+        namespace: &str,
+        kind: BlockKind,
+        model_version: &str,
+    ) -> Result<(i64, usize)> {
+        let existing: Option<(i64, i64)> = tx
+            .query_row(
+                "SELECT block_id, total_tokens FROM blocks
+                 WHERE namespace = ?1 AND kind = ?2 AND status = 'active'
+                 ORDER BY block_id DESC LIMIT 1",
+                params![namespace, kind.as_str()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+
+        if let Some((bid, toks)) = existing {
+            return Ok((bid, toks.max(0) as usize));
+        }
+
+        let now = unix_now();
+        let default_tier = match kind {
+            BlockKind::Keyword => StorageTier::Vram,
+            BlockKind::Summary => StorageTier::HostRam,
+        };
+        tx.execute(
+            "INSERT INTO blocks(namespace, kind, status, total_tokens, created_at, kv_model_version, kv_tier)
+             VALUES(?1, ?2, 'active', 0, ?3, ?4, ?5)",
+            params![
+                namespace,
+                kind.as_str(),
+                now,
+                model_version,
+                default_tier.as_str()
+            ],
+        )?;
+        Ok((tx.last_insert_rowid(), 0))
+    }
+
+    /// Insert a new three-layer memory record with:
+    /// - Strictly append-only keyword prefix updates (new keywords appended to tail `seq_no`)
+    /// - Auto-sealing of keyword blocks when exceeding `keyword_block_token_limit`
+    /// - Append-only summary insertion into active tail block, auto-sealing when >= `summary_block_token_limit`
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_memory(
+        &self,
+        namespace: &str,
+        model_version: &str,
+        detail_content: &str,
+        summary_content: &str,
+        keywords: &[String],
+        source_id: Option<&str>,
+        event_time: Option<&str>,
+        keyword_block_token_limit: usize,
+        summary_block_token_limit: usize,
+    ) -> Result<(MemoryRecord, Vec<String>, Option<i64>)> {
+        let uuid = generate_uuid_v7();
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let out = Self::insert_memory_in_tx(
+            &tx,
+            namespace,
+            model_version,
+            &uuid,
+            None,
+            detail_content,
+            summary_content,
+            keywords,
+            source_id,
+            event_time,
+            MemoryStatus::Active,
+            None,
+            keyword_block_token_limit,
+            summary_block_token_limit,
+        )?;
+        tx.commit()?;
+        Ok(out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert_memory_in_tx(
+        tx: &rusqlite::Transaction<'_>,
+        namespace: &str,
+        model_version: &str,
+        uuid: &str,
+        domain_id: Option<&str>,
+        detail_content: &str,
+        summary_content: &str,
+        keywords: &[String],
+        source_id: Option<&str>,
+        event_time: Option<&str>,
+        initial_status: MemoryStatus,
+        created_at_override: Option<i64>,
+        keyword_block_token_limit: usize,
+        summary_block_token_limit: usize,
+    ) -> Result<(MemoryRecord, Vec<String>, Option<i64>)> {
+        let now = unix_now();
+        let created_ts = created_at_override.filter(|&t| t > 0).unwrap_or(now);
+
+        let detail_tokens = estimate_tokens(detail_content);
+        let summary_tokens = estimate_tokens(summary_content);
+
+        // 1. Allocate/append to active summary block (seal if adding exceeds limit and block non-empty)
+        let (mut summary_block_id, mut summary_block_tokens) =
+            Self::get_or_create_active_block(tx, namespace, BlockKind::Summary, model_version)?;
+
+        let mut sealed_summary_block_id = None;
+        let line_overhead = 8; // memory_id + colon + newline
+        let entry_summary_tokens = summary_tokens + line_overhead;
+
+        if summary_block_tokens > 0
+            && summary_block_tokens + entry_summary_tokens > summary_block_token_limit
+        {
+            tx.execute(
+                "UPDATE blocks SET status = 'sealed', kv_tier = 'disk' WHERE block_id = ?1",
+                params![summary_block_id],
+            )?;
+            sealed_summary_block_id = Some(summary_block_id);
+            let (new_bid, _) = Self::get_or_create_active_block(
+                tx,
+                namespace,
+                BlockKind::Summary,
+                model_version,
+            )?;
+            summary_block_id = new_bid;
+            summary_block_tokens = 0;
+        }
+
+        // Insert memory record
+        tx.execute(
+            "INSERT INTO memories(
+                uuid, namespace, domain_id, detail_content, detail_tokens,
+                summary_content, summary_tokens, summary_block_id,
+                source_id, event_time,
+                status, access_count, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0, ?12, ?13)",
+            params![
+                uuid,
+                namespace,
+                domain_id,
+                detail_content,
+                detail_tokens as i64,
+                summary_content,
+                summary_tokens as i64,
+                summary_block_id,
+                source_id,
+                event_time,
+                initial_status.as_str(),
+                created_ts,
+                now
+            ],
+        )?;
+        let memory_id = tx.last_insert_rowid();
+
+        let new_summary_total = summary_block_tokens + entry_summary_tokens;
+        tx.execute(
+            "UPDATE blocks SET total_tokens = ?1 WHERE block_id = ?2",
+            params![new_summary_total as i64, summary_block_id],
+        )?;
+        if new_summary_total >= summary_block_token_limit {
+            tx.execute(
+                "UPDATE blocks SET status = 'sealed', kv_tier = 'disk' WHERE block_id = ?1",
+                params![summary_block_id],
+            )?;
+            sealed_summary_block_id = Some(summary_block_id);
+        }
+
+        // 2. Append-only keywords & inverted index (only for active inserts; tombstoned arrivals don't pollute prefixes)
+        let mut clean_keywords = Vec::new();
+        let mut seen_norm = HashSet::new();
+        for raw_kw in keywords {
+            let trimmed = raw_kw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let norm = Self::normalize_kw(trimmed);
+            if seen_norm.insert(norm) {
+                clean_keywords.push(trimmed.to_string());
+            }
+        }
+
+        let mut new_keywords_appended = Vec::new();
+        if initial_status == MemoryStatus::Active {
+            let mut max_seq: i64 = tx.query_row(
+                "SELECT COALESCE(MAX(seq_no), 0) FROM keywords WHERE namespace = ?1",
+                params![namespace],
+                |r| r.get(0),
+            )?;
+
+            for kw_text in &clean_keywords {
+                let norm = Self::normalize_kw(kw_text);
+                let existing_kw: Option<i64> = tx
+                    .query_row(
+                        "SELECT kw_id FROM keywords WHERE namespace = ?1 AND norm_text = ?2",
+                        params![namespace, norm],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+
+                let kw_id = if let Some(id) = existing_kw {
+                    tx.execute(
+                        "UPDATE keywords SET active_ref_count = active_ref_count + 1 WHERE kw_id = ?1",
+                        params![id],
+                    )?;
+                    id
+                } else {
+                    // Strictly append to active keyword block tail
+                    let (mut kw_block_id, mut kw_block_tokens) = Self::get_or_create_active_block(
+                        tx,
+                        namespace,
+                        BlockKind::Keyword,
+                        model_version,
+                    )?;
+                    let kw_toks = estimate_tokens(kw_text) + 4;
+                    if kw_block_tokens > 0 && kw_block_tokens + kw_toks > keyword_block_token_limit {
+                        tx.execute(
+                            "UPDATE blocks SET status = 'sealed', kv_tier = 'host_ram' WHERE block_id = ?1",
+                            params![kw_block_id],
+                        )?;
+                        let (new_bid, _) = Self::get_or_create_active_block(
+                            tx,
+                            namespace,
+                            BlockKind::Keyword,
+                            model_version,
+                        )?;
+                        kw_block_id = new_bid;
+                        kw_block_tokens = 0;
+                    }
+
+                    max_seq += 1;
+                    tx.execute(
+                        "INSERT INTO keywords(namespace, text, norm_text, seq_no, block_id, active_ref_count)
+                         VALUES(?1, ?2, ?3, ?4, ?5, 1)",
+                        params![namespace, kw_text, norm, max_seq, kw_block_id],
+                    )?;
+                    let new_kw_id = tx.last_insert_rowid();
+                    tx.execute(
+                        "UPDATE blocks SET total_tokens = ?1 WHERE block_id = ?2",
+                        params![(kw_block_tokens + kw_toks) as i64, kw_block_id],
+                    )?;
+                    new_keywords_appended.push(kw_text.clone());
+                    new_kw_id
+                };
+
+                tx.execute(
+                    "INSERT OR IGNORE INTO memory_keywords(memory_id, kw_id) VALUES(?1, ?2)",
+                    params![memory_id, kw_id],
+                )?;
+            }
+        }
+
+        let record = MemoryRecord {
+            id: memory_id,
+            uuid: uuid.to_string(),
+            namespace: namespace.to_string(),
+            detail_content: detail_content.to_string(),
+            detail_tokens,
+            summary_content: summary_content.to_string(),
+            summary_tokens,
+            keywords: clean_keywords,
+            summary_block_id,
+            source_id: source_id.map(|s| s.to_string()),
+            event_time: event_time.map(|s| s.to_string()),
+            status: initial_status,
+            access_count: 0,
+            created_at: created_ts,
+            updated_at: now,
+        };
+
+        Ok((record, new_keywords_appended, sealed_summary_block_id))
+    }
+
+    /// Tombstone a memory (`deleted` or `superseded`) without mutating any sealed prefix block.
+    pub fn tombstone_memory(
+        &self,
+        namespace: &str,
+        memory_id: i64,
+        new_status: MemoryStatus,
+    ) -> Result<bool> {
+        Ok(self
+            .tombstone_memory_returning_uuid(namespace, memory_id, new_status)?
+            .is_some())
+    }
+
+    /// Tombstone a memory (`deleted` or `superseded`) and return its global `uuid` if it transitioned
+    /// from `active` -> tombstoned (used for emitting Op-Log tombstones).
+    pub fn tombstone_memory_returning_uuid(
+        &self,
+        namespace: &str,
+        memory_id: i64,
+        new_status: MemoryStatus,
+    ) -> Result<Option<String>> {
+        if new_status == MemoryStatus::Active {
+            return Err(HaroError::Config(
+                "cannot tombstone a memory with status=Active".to_string(),
+            ));
+        }
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let now = unix_now();
+
+        let existing_uuid: Option<String> = tx
+            .query_row(
+                "SELECT uuid FROM memories WHERE id = ?1 AND namespace = ?2 AND status = 'active'",
+                params![memory_id, namespace],
+                |r| r.get(0),
+            )
+            .optional()?;
+
+        let Some(uuid) = existing_uuid else {
+            return Ok(None);
+        };
+
+        let affected = tx.execute(
+            "UPDATE memories SET status = ?1, updated_at = ?2
+             WHERE id = ?3 AND namespace = ?4 AND status = 'active'",
+            params![new_status.as_str(), now, memory_id, namespace],
+        )?;
+
+        if affected > 0 {
+            // Decrement active_ref_count for associated keywords (keep in prefix until idle compaction!)
+            tx.execute(
+                "UPDATE keywords
+                 SET active_ref_count = MAX(0, active_ref_count - 1)
+                 WHERE kw_id IN (SELECT kw_id FROM memory_keywords WHERE memory_id = ?1)",
+                params![memory_id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(if affected > 0 { Some(uuid) } else { None })
+    }
+
+    /// Atomically supersede `old_memory_id` and insert all replacement memories inside a SINGLE
+    /// SQLite `BEGIN IMMEDIATE` transaction (all-or-nothing: never leaves an orphaned deletion if
+    /// insert fails, and never holds a write lock across async LLM network I/O).
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub fn replace_memory_atomic(
+        &self,
+        namespace: &str,
+        model_version: &str,
+        old_memory_id: i64,
+        replacements: &[(String, String, Vec<String>)],
+        source_id: Option<&str>,
+        event_time: Option<&str>,
+        keyword_block_token_limit: usize,
+        summary_block_token_limit: usize,
+    ) -> Result<(String, Vec<(MemoryRecord, Vec<String>, Option<i64>)>)> {
+        if replacements.is_empty() {
+            return Err(HaroError::Config(
+                "replace_memory_atomic requires at least one replacement memory".to_string(),
+            ));
+        }
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let now = unix_now();
+
+        let existing_uuid: Option<String> = tx
+            .query_row(
+                "SELECT uuid FROM memories WHERE id = ?1 AND namespace = ?2 AND status = 'active'",
+                params![old_memory_id, namespace],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(old_uuid) = existing_uuid else {
+            return Err(HaroError::NotFound(format!("memory_id={old_memory_id}")));
+        };
+
+        tx.execute(
+            "UPDATE memories SET status = 'superseded', updated_at = ?1
+             WHERE id = ?2 AND namespace = ?3 AND status = 'active'",
+            params![now, old_memory_id, namespace],
+        )?;
+        tx.execute(
+            "UPDATE keywords
+             SET active_ref_count = MAX(0, active_ref_count - 1)
+             WHERE kw_id IN (SELECT kw_id FROM memory_keywords WHERE memory_id = ?1)",
+            params![old_memory_id],
+        )?;
+
+        let mut inserted = Vec::with_capacity(replacements.len());
+        for (detail, summary, kws) in replacements {
+            let uuid = generate_uuid_v7();
+            let res = Self::insert_memory_in_tx(
+                &tx,
+                namespace,
+                model_version,
+                &uuid,
+                None,
+                detail,
+                summary,
+                kws,
+                source_id,
+                event_time,
+                MemoryStatus::Active,
+                None,
+                keyword_block_token_limit,
+                summary_block_token_limit,
+            )?;
+            inserted.push(res);
+        }
+
+        tx.commit()?;
+        Ok((old_uuid, inserted))
+    }
+
+    /// Atomically supersede one or more active memories AND insert a single replacement memory
+    /// inside ONE SQLite `BEGIN IMMEDIATE` transaction (used by write-time conflict resolution).
+    /// Prevents partial data loss if the replacement insert fails or the process crashes mid-update.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub fn supersede_and_insert_memory_atomic(
+        &self,
+        namespace: &str,
+        model_version: &str,
+        supersede_ids: &[i64],
+        detail_content: &str,
+        summary_content: &str,
+        keywords: &[String],
+        source_id: Option<&str>,
+        event_time: Option<&str>,
+        keyword_block_token_limit: usize,
+        summary_block_token_limit: usize,
+    ) -> Result<(Vec<(i64, String)>, MemoryRecord, Vec<String>, Option<i64>)> {
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let now = unix_now();
+
+        let mut superseded: Vec<(i64, String)> = Vec::new();
+        for &old_id in supersede_ids {
+            let row: Option<(String, String)> = tx
+                .query_row(
+                    "SELECT status, COALESCE(uuid, '') FROM memories WHERE namespace = ?1 AND id = ?2",
+                    params![namespace, old_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            if let Some((cur_status, old_uuid)) = row {
+                if cur_status == "active" {
+                    tx.execute(
+                        "UPDATE memories SET status = ?1, updated_at = ?2 WHERE id = ?3",
+                        params![MemoryStatus::Superseded.as_str(), now, old_id],
+                    )?;
+                    tx.execute(
+                        "UPDATE keywords
+                         SET active_ref_count = MAX(0, active_ref_count - 1)
+                         WHERE kw_id IN (SELECT kw_id FROM memory_keywords WHERE memory_id = ?1)",
+                        params![old_id],
+                    )?;
+                    superseded.push((old_id, old_uuid));
+                }
+            }
+        }
+
+        let new_uuid = generate_uuid_v7();
+        let (rec, new_kws, sealed_block_id) = Self::insert_memory_in_tx(
+            &tx,
+            namespace,
+            model_version,
+            &new_uuid,
+            None,
+            detail_content,
+            summary_content,
+            keywords,
+            source_id,
+            event_time,
+            MemoryStatus::Active,
+            None,
+            keyword_block_token_limit,
+            summary_block_token_limit,
+        )?;
+
+        tx.commit()?;
+        Ok((superseded, rec, new_kws, sealed_block_id))
+    }
+
+    /// Top high-frequency active keywords for controlled vocabulary alignment during ingestion.
+    pub fn top_reference_keywords(&self, namespace: &str, limit: usize) -> Result<Vec<String>> {
+        let conn = self.lock_conn();
+        let lim = i64::try_from(limit).unwrap_or(i64::MAX);
+        let mut stmt = conn.prepare(
+            "SELECT text FROM keywords
+             WHERE namespace = ?1 AND active_ref_count > 0
+             ORDER BY active_ref_count DESC, seq_no ASC
+             LIMIT ?2",
+        )?;
+        let rows = stmt
+            .query_map(params![namespace, lim], |r| r.get(0))?
+            .collect::<std::result::Result<Vec<String>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Fetch all blocks of a given kind (`Keyword` or `Summary`), enriched with recent hit rate H(Bi).
+    pub fn list_blocks(
+        &self,
+        namespace: &str,
+        kind: BlockKind,
+        hit_rate_window: usize,
+        active_cold_start_boost: f32,
+    ) -> Result<Vec<BlockMetadata>> {
+        let conn = self.lock_conn();
+        let win = i64::try_from(hit_rate_window).unwrap_or(i64::MAX);
+
+        // Compute total queries in recent window
+        let mut q_stmt = conn.prepare(
+            "SELECT query_id FROM query_events
+             WHERE namespace = ?1
+             ORDER BY query_id DESC LIMIT ?2",
+        )?;
+        let recent_qids: Vec<i64> = q_stmt
+            .query_map(params![namespace, win], |r| r.get(0))?
+            .collect::<std::result::Result<Vec<i64>, _>>()?;
+        let q_recent = recent_qids.len();
+        let min_qid = recent_qids.last().copied().unwrap_or(i64::MAX);
+
+        let mut hit_map: HashMap<i64, i64> = HashMap::new();
+        if q_recent > 0 {
+            let mut h_stmt = conn.prepare(
+                "SELECT block_id, SUM(hit_count) FROM block_hits
+                 WHERE namespace = ?1 AND query_id >= ?2
+                 GROUP BY block_id",
+            )?;
+            let h_rows = h_stmt.query_map(params![namespace, min_qid], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+            })?;
+            for row in h_rows {
+                let (bid, cnt) = row?;
+                hit_map.insert(bid, cnt);
+            }
+        }
+
+        let mut b_stmt = conn.prepare(
+            "SELECT block_id, namespace, status, total_tokens, created_at, kv_model_version, kv_tier
+             FROM blocks
+             WHERE namespace = ?1 AND kind = ?2
+             ORDER BY block_id ASC",
+        )?;
+        let blocks = b_stmt
+            .query_map(params![namespace, kind.as_str()], |r| {
+                let block_id: i64 = r.get(0)?;
+                let status = BlockStatus::from_str(&r.get::<_, String>(2)?);
+                let hits = *hit_map.get(&block_id).unwrap_or(&0) as f32;
+                let base_rate = if q_recent > 0 {
+                    hits / (q_recent as f32)
+                } else {
+                    0.0
+                };
+                // Cold-start priority boost for active tail block so newly written memories aren't starved
+                let recent_hit_rate = if status == BlockStatus::Active {
+                    base_rate.max(active_cold_start_boost)
+                } else {
+                    base_rate
+                };
+                Ok(BlockMetadata {
+                    block_id,
+                    namespace: r.get(1)?,
+                    kind,
+                    status,
+                    total_tokens: r.get::<_, i64>(3)?.max(0) as usize,
+                    created_at: r.get(4)?,
+                    kv_model_version: r.get(5)?,
+                    kv_tier: StorageTier::from_str(&r.get::<_, String>(6)?),
+                    recent_hit_rate,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+
+        Ok(blocks)
+    }
+
+    /// Fetch ALL keywords in a specific keyword block in strictly ascending `seq_no` order.
+    /// Includes logically dead keywords until idle compaction to guarantee 100% prefix stability.
+    pub fn keywords_in_block(&self, namespace: &str, block_id: i64) -> Result<Vec<KeywordEntry>> {
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "SELECT kw_id, namespace, text, seq_no, block_id, active_ref_count
+             FROM keywords
+             WHERE namespace = ?1 AND block_id = ?2
+             ORDER BY seq_no ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![namespace, block_id], |r| {
+                Ok(KeywordEntry {
+                    kw_id: r.get(0)?,
+                    namespace: r.get(1)?,
+                    text: r.get(2)?,
+                    seq_no: r.get(3)?,
+                    block_id: r.get(4)?,
+                    active_ref_count: r.get(5)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Fetch ALL summary entries in a specific summary block in strictly ascending insertion order (`id ASC`).
+    /// Includes tombstoned rows until idle compaction so sealed block prefix KV caches remain 100% immutable!
+    pub fn summaries_in_block(&self, namespace: &str, block_id: i64) -> Result<Vec<(i64, String)>> {
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "SELECT id, summary_content FROM memories
+             WHERE namespace = ?1 AND summary_block_id = ?2
+             ORDER BY id ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![namespace, block_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Lookup active memories matching any of the selected keyword IDs or keyword strings.
+    /// Returns `(MemoryRecord, matched_keyword_count)` deduplicated and filtered for `status = 'active'`.
+    pub fn lookup_memories_by_keywords(
+        &self,
+        namespace: &str,
+        kw_ids: &[i64],
+        kw_texts: &[String],
+    ) -> Result<Vec<(MemoryRecord, usize)>> {
+        let conn = self.lock_conn();
+
+        let mut resolved_kw_ids: HashSet<i64> = kw_ids.iter().copied().collect();
+        for text in kw_texts {
+            let norm = Self::normalize_kw(text);
+            if let Some(id) = conn
+                .query_row(
+                    "SELECT kw_id FROM keywords WHERE namespace = ?1 AND norm_text = ?2",
+                    params![namespace, norm],
+                    |r| r.get::<_, i64>(0),
+                )
+                .optional()?
+            {
+                resolved_kw_ids.insert(id);
+            }
+        }
+
+        if resolved_kw_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        // Count matched keywords per active memory
+        let mut mem_hits: HashMap<i64, usize> = HashMap::new();
+        let mut stmt = conn.prepare(
+            "SELECT m.id FROM memories m
+             INNER JOIN memory_keywords mk ON m.id = mk.memory_id
+             WHERE m.namespace = ?1 AND m.status = 'active' AND mk.kw_id = ?2",
+        )?;
+        for kid in &resolved_kw_ids {
+            let ids = stmt.query_map(params![namespace, kid], |r| r.get::<_, i64>(0))?;
+            for id_res in ids {
+                let mid = id_res?;
+                *mem_hits.entry(mid).or_insert(0) += 1;
+            }
+        }
+
+        let mut results = Vec::with_capacity(mem_hits.len());
+        for (mid, hit_cnt) in mem_hits {
+            if let Some(rec) = Self::fetch_active_memory_inner(&conn, namespace, mid)? {
+                results.push((rec, hit_cnt));
+            }
+        }
+
+        // Deterministic ordering: higher keyword overlap first, then recency, then stable ID ascending
+        results.sort_by(|a, b| {
+            b.1.cmp(&a.1)
+                .then_with(|| b.0.created_at.cmp(&a.0.created_at))
+                .then_with(|| a.0.id.cmp(&b.0.id))
+        });
+        Ok(results)
+    }
+
+    /// Filter candidate memory IDs against SQLite (tombstone check!) and return active `MemoryRecord`s.
+    pub fn fetch_active_memories(
+        &self,
+        namespace: &str,
+        memory_ids: &[i64],
+    ) -> Result<Vec<MemoryRecord>> {
+        let conn = self.lock_conn();
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        for &mid in memory_ids {
+            if !seen.insert(mid) {
+                continue;
+            }
+            if let Some(rec) = Self::fetch_active_memory_inner(&conn, namespace, mid)? {
+                out.push(rec);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Fetch up to `limit` active memories sharing a given `source_id` in chronological insert order
+    /// (`id ASC`), leveraging `idx_memories_source`. Strictly ignores tombstoned (`deleted`/`superseded`) rows.
+    pub fn fetch_active_memories_by_source_id(
+        &self,
+        namespace: &str,
+        source_id: &str,
+        limit: usize,
+    ) -> Result<Vec<MemoryRecord>> {
+        if source_id.trim().is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let conn = self.lock_conn();
+        let lim = i64::try_from(limit).unwrap_or(i64::MAX);
+        let ids: Vec<i64> = {
+            let mut stmt = conn.prepare(
+                "SELECT id FROM memories
+                 WHERE namespace = ?1 AND source_id = ?2 AND status = 'active'
+                 ORDER BY id ASC
+                 LIMIT ?3",
+            )?;
+            let rows = stmt
+                .query_map(params![namespace, source_id, lim], |r| r.get(0))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            rows
+        };
+        let mut out = Vec::with_capacity(ids.len());
+        for mid in ids {
+            if let Some(rec) = Self::fetch_active_memory_inner(&conn, namespace, mid)? {
+                out.push(rec);
+            }
+        }
+        Ok(out)
+    }
+
+    fn fetch_active_memory_inner(
+        conn: &Connection,
+        namespace: &str,
+        memory_id: i64,
+    ) -> Result<Option<MemoryRecord>> {
+        let row = conn
+            .query_row(
+                "SELECT id, COALESCE(uuid, ''), namespace, detail_content, detail_tokens,
+                        summary_content, summary_tokens, summary_block_id,
+                        source_id, event_time,
+                        status, access_count, created_at, updated_at
+                 FROM memories
+                 WHERE id = ?1 AND namespace = ?2 AND status = 'active'",
+                params![memory_id, namespace],
+                |r| {
+                    Ok(MemoryRecord {
+                        id: r.get(0)?,
+                        uuid: r.get(1)?,
+                        namespace: r.get(2)?,
+                        detail_content: r.get(3)?,
+                        detail_tokens: r.get::<_, i64>(4)?.max(0) as usize,
+                        summary_content: r.get(5)?,
+                        summary_tokens: r.get::<_, i64>(6)?.max(0) as usize,
+                        keywords: Vec::new(),
+                        summary_block_id: r.get(7)?,
+                        source_id: r.get(8)?,
+                        event_time: r.get(9)?,
+                        status: MemoryStatus::from_str(&r.get::<_, String>(10)?),
+                        access_count: r.get(11)?,
+                        created_at: r.get(12)?,
+                        updated_at: r.get(13)?,
+                    })
+                },
+            )
+            .optional()?;
+
+        if let Some(mut rec) = row {
+            let mut k_stmt = conn.prepare(
+                "SELECT k.text FROM keywords k
+                 INNER JOIN memory_keywords mk ON k.kw_id = mk.kw_id
+                 WHERE mk.memory_id = ?1 ORDER BY k.seq_no ASC",
+            )?;
+            rec.keywords = k_stmt
+                .query_map(params![memory_id], |r| r.get(0))?
+                .collect::<std::result::Result<Vec<String>, _>>()?;
+            Ok(Some(rec))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Record a completed recall query and increment access counts + sliding-window block hits.
+    /// Feeds BOTH keyword-path hits and fallback-path hits into block hit-rate H(Bi)!
+    pub fn record_query_hits(&self, namespace: &str, matched_memory_ids: &[i64]) -> Result<()> {
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let now = unix_now();
+
+        tx.execute(
+            "INSERT INTO query_events(namespace, created_at) VALUES(?1, ?2)",
+            params![namespace, now],
+        )?;
+        let qid = tx.last_insert_rowid();
+
+        let mut summary_block_counts: HashMap<i64, i64> = HashMap::new();
+        let mut kw_block_counts: HashMap<i64, i64> = HashMap::new();
+
+        for &mid in matched_memory_ids {
+            tx.execute(
+                "UPDATE memories SET access_count = access_count + 1 WHERE id = ?1 AND namespace = ?2",
+                params![mid, namespace],
+            )?;
+            if let Some(s_bid) = tx
+                .query_row(
+                    "SELECT summary_block_id FROM memories WHERE id = ?1 AND namespace = ?2",
+                    params![mid, namespace],
+                    |r| r.get::<_, i64>(0),
+                )
+                .optional()?
+            {
+                *summary_block_counts.entry(s_bid).or_insert(0) += 1;
+            }
+            let mut ks = tx.prepare(
+                "SELECT DISTINCT k.block_id FROM keywords k
+                 INNER JOIN memory_keywords mk ON k.kw_id = mk.kw_id
+                 WHERE mk.memory_id = ?1 AND k.namespace = ?2",
+            )?;
+            let kbids: Vec<i64> = ks
+                .query_map(params![mid, namespace], |r| r.get(0))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            for kb in kbids {
+                *kw_block_counts.entry(kb).or_insert(0) += 1;
+            }
+        }
+
+        for (bid, cnt) in summary_block_counts.into_iter().chain(kw_block_counts) {
+            tx.execute(
+                "INSERT INTO block_hits(query_id, namespace, block_id, hit_count)
+                 VALUES(?1, ?2, ?3, ?4)
+                 ON CONFLICT(query_id, block_id) DO UPDATE SET hit_count = hit_count + excluded.hit_count",
+                params![qid, namespace, bid, cnt],
+            )?;
+        }
+
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Record main-model adoption feedback for dedicated small-model LoRA/distillation training.
+    pub fn record_feedback(
+        &self,
+        namespace: &str,
+        query_text: &str,
+        target_keywords: &[String],
+        memory_id: i64,
+        adopted: bool,
+    ) -> Result<()> {
+        let conn = self.lock_conn();
+        let now = unix_now();
+        let kw_json = serde_json::to_string(target_keywords)?;
+        conn.execute(
+            "INSERT INTO feedback_samples(namespace, query_text, target_keywords, memory_id, adopted, created_at)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+            params![namespace, query_text, kw_json, memory_id, if adopted { 1 } else { 0 }, now],
+        )?;
+        Ok(())
+    }
+
+    /// Export collected feedback triples as JSONL for small-model fine-tuning / distillation.
+    pub fn export_feedback_jsonl(&self, namespace: &str) -> Result<String> {
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "SELECT f.query_text, f.target_keywords, f.memory_id, f.adopted, m.summary_content
+             FROM feedback_samples f
+             LEFT JOIN memories m ON f.memory_id = m.id AND m.namespace = f.namespace
+             WHERE f.namespace = ?1 ORDER BY f.id ASC",
+        )?;
+        let rows = stmt.query_map(params![namespace], |r| {
+            Ok(serde_json::json!({
+                "query": r.get::<_, String>(0)?,
+                "target_keywords": serde_json::from_str::<Vec<String>>(&r.get::<_, String>(1)?).unwrap_or_default(),
+                "memory_id": r.get::<_, i64>(2)?,
+                "adopted": r.get::<_, i64>(3)? == 1,
+                "memory_summary": r.get::<_, Option<String>>(4)?,
+            }))
+        })?;
+        let mut lines = Vec::new();
+        for row in rows {
+            lines.push(row?.to_string());
+        }
+        Ok(lines.join("\n"))
+    }
+
+    /// Idle-time compaction:
+    /// 1) Rebuilds keyword pool if dead keyword ratio >= `kw_threshold`
+    /// 2) Compacts individual dirty sealed summary blocks whose dead ratio >= `summary_threshold`
+    /// 3) Updates block `kv_model_version` atomically if model version changed
+    pub fn compact(
+        &self,
+        namespace: &str,
+        new_model_version: &str,
+        kw_threshold: f32,
+        summary_threshold: f32,
+        keyword_block_token_limit: usize,
+        _summary_block_token_limit: usize,
+    ) -> Result<CompactionReport> {
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let now = unix_now();
+
+        let mut report = CompactionReport {
+            removed_dead_keywords: 0,
+            rebuilt_keyword_blocks: 0,
+            compacted_summary_blocks: 0,
+            model_version_switched: false,
+        };
+
+        // 1. Check dead keywords ratio
+        let total_kw: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM keywords WHERE namespace = ?1",
+            params![namespace],
+            |r| r.get(0),
+        )?;
+        let dead_kw: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM keywords WHERE namespace = ?1 AND active_ref_count = 0",
+            params![namespace],
+            |r| r.get(0),
+        )?;
+
+        if total_kw > 0 && dead_kw > 0 && (dead_kw as f32 / total_kw as f32) >= kw_threshold {
+            let deleted = tx.execute(
+                "DELETE FROM keywords WHERE namespace = ?1 AND active_ref_count = 0",
+                params![namespace],
+            )?;
+            report.removed_dead_keywords = deleted;
+
+            // Re-pack surviving keywords cleanly into fresh blocks preserving relative order
+            let surviving: Vec<(i64, String)> = {
+                let mut s = tx.prepare(
+                    "SELECT kw_id, text FROM keywords WHERE namespace = ?1 ORDER BY seq_no ASC",
+                )?;
+                let rows = s
+                    .query_map(params![namespace], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                rows
+            };
+
+            tx.execute(
+                "INSERT INTO blocks(namespace, kind, status, total_tokens, created_at, kv_model_version, kv_tier)
+                 VALUES(?1, 'keyword', 'active', 0, ?2, ?3, 'vram')",
+                params![namespace, now, new_model_version],
+            )?;
+            let mut cur_bid = tx.last_insert_rowid();
+            let mut cur_toks = 0usize;
+            let mut new_blocks = vec![cur_bid];
+
+            for (idx, (kw_id, text)) in surviving.iter().enumerate() {
+                let ktoks = estimate_tokens(text) + 4;
+                if cur_toks > 0 && cur_toks + ktoks > keyword_block_token_limit {
+                    tx.execute(
+                        "UPDATE blocks SET status = 'sealed', total_tokens = ?1, kv_tier = 'host_ram' WHERE block_id = ?2",
+                        params![cur_toks as i64, cur_bid],
+                    )?;
+                    tx.execute(
+                        "INSERT INTO blocks(namespace, kind, status, total_tokens, created_at, kv_model_version, kv_tier)
+                         VALUES(?1, 'keyword', 'active', 0, ?2, ?3, 'vram')",
+                        params![namespace, now, new_model_version],
+                    )?;
+                    cur_bid = tx.last_insert_rowid();
+                    cur_toks = 0;
+                    new_blocks.push(cur_bid);
+                }
+                cur_toks += ktoks;
+                tx.execute(
+                    "UPDATE keywords SET seq_no = ?1, block_id = ?2 WHERE kw_id = ?3",
+                    params![(idx + 1) as i64, cur_bid, kw_id],
+                )?;
+            }
+            tx.execute(
+                "UPDATE blocks SET total_tokens = ?1 WHERE block_id = ?2",
+                params![cur_toks as i64, cur_bid],
+            )?;
+
+            // Remove orphaned old keyword blocks
+            let keep_set: HashSet<i64> = new_blocks.into_iter().collect();
+            let all_kb: Vec<i64> = {
+                let mut s = tx.prepare(
+                    "SELECT block_id FROM blocks WHERE namespace = ?1 AND kind = 'keyword'",
+                )?;
+                let rows = s
+                    .query_map(params![namespace], |r| r.get(0))?
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                rows
+            };
+            for bid in all_kb {
+                if !keep_set.contains(&bid) {
+                    tx.execute("DELETE FROM blocks WHERE block_id = ?1", params![bid])?;
+                }
+            }
+            report.rebuilt_keyword_blocks = keep_set.len();
+        }
+
+        // 2. Compact dirty sealed summary blocks individually
+        let sealed_sblocks: Vec<i64> = {
+            let mut s = tx.prepare(
+                "SELECT block_id FROM blocks
+                 WHERE namespace = ?1 AND kind = 'summary' AND status = 'sealed'",
+            )?;
+            let rows = s
+                .query_map(params![namespace], |r| r.get(0))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            rows
+        };
+
+        for bid in sealed_sblocks {
+            let total_m: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM memories WHERE summary_block_id = ?1",
+                params![bid],
+                |r| r.get(0),
+            )?;
+            let dead_m: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM memories WHERE summary_block_id = ?1 AND status != 'active'",
+                params![bid],
+                |r| r.get(0),
+            )?;
+            if total_m > 0 && dead_m > 0 && (dead_m as f32 / total_m as f32) >= summary_threshold {
+                // Preserve compacted tombstones in sync_pending_tombstones so full Op-Log replay never resurrects them
+                tx.execute(
+                    "INSERT OR REPLACE INTO sync_pending_tombstones(namespace, target_uuid, status, ts)
+                     SELECT namespace, uuid, status, updated_at
+                     FROM memories
+                     WHERE summary_block_id = ?1 AND status != 'active' AND uuid IS NOT NULL AND uuid != ''",
+                    params![bid],
+                )?;
+                tx.execute(
+                    "DELETE FROM memories WHERE summary_block_id = ?1 AND status != 'active'",
+                    params![bid],
+                )?;
+                let remaining_toks: i64 = tx.query_row(
+                    "SELECT COALESCE(SUM(summary_tokens + 8), 0) FROM memories WHERE summary_block_id = ?1",
+                    params![bid],
+                    |r| r.get(0),
+                )?;
+                if remaining_toks == 0 {
+                    tx.execute("DELETE FROM blocks WHERE block_id = ?1", params![bid])?;
+                } else {
+                    tx.execute(
+                        "UPDATE blocks SET total_tokens = ?1, status = 'sealed', kv_model_version = ?2 WHERE block_id = ?3",
+                        params![remaining_toks, new_model_version, bid],
+                    )?;
+                }
+                report.compacted_summary_blocks += 1;
+            }
+        }
+
+        // 3. Atomic model version switch on all blocks if model version changed
+        let outdated: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM blocks WHERE namespace = ?1 AND kv_model_version != ?2",
+            params![namespace, new_model_version],
+            |r| r.get(0),
+        )?;
+        if outdated > 0 {
+            tx.execute(
+                "UPDATE blocks SET kv_model_version = ?1 WHERE namespace = ?2",
+                params![new_model_version, namespace],
+            )?;
+            report.model_version_switched = true;
+        }
+
+        // 4. Prune old query_events / block_hits beyond retention cap and delete orphaned block_hits
+        const MAX_RETAINED_QUERY_EVENTS: i64 = 1000;
+        let cutoff_qid: Option<i64> = tx
+            .query_row(
+                "SELECT query_id FROM query_events
+                 WHERE namespace = ?1
+                 ORDER BY query_id DESC
+                 LIMIT 1 OFFSET ?2",
+                params![namespace, MAX_RETAINED_QUERY_EVENTS],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(cutoff) = cutoff_qid {
+            tx.execute(
+                "DELETE FROM block_hits WHERE namespace = ?1 AND query_id <= ?2",
+                params![namespace, cutoff],
+            )?;
+            tx.execute(
+                "DELETE FROM query_events WHERE namespace = ?1 AND query_id <= ?2",
+                params![namespace, cutoff],
+            )?;
+        }
+        tx.execute(
+            "DELETE FROM block_hits
+             WHERE namespace = ?1
+               AND block_id NOT IN (SELECT block_id FROM blocks WHERE namespace = ?1)",
+            params![namespace],
+        )?;
+
+        tx.commit()?;
+        Ok(report)
+    }
+
+    pub fn stats(&self, namespace: &str, model_version: &str, threshold: usize) -> Result<EngineStats> {
+        let conn = self.lock_conn();
+        let active_memories: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM memories WHERE namespace = ?1 AND status = 'active'",
+            params![namespace],
+            |r| r.get(0),
+        )?;
+        let tombstoned_memories: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM memories WHERE namespace = ?1 AND status != 'active'",
+            params![namespace],
+            |r| r.get(0),
+        )?;
+        let total_keywords: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM keywords WHERE namespace = ?1",
+            params![namespace],
+            |r| r.get(0),
+        )?;
+        let dead_keywords: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM keywords WHERE namespace = ?1 AND active_ref_count = 0",
+            params![namespace],
+            |r| r.get(0),
+        )?;
+        let keyword_blocks: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM blocks WHERE namespace = ?1 AND kind = 'keyword'",
+            params![namespace],
+            |r| r.get(0),
+        )?;
+        let summary_blocks_sealed: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM blocks WHERE namespace = ?1 AND kind = 'summary' AND status = 'sealed'",
+            params![namespace],
+            |r| r.get(0),
+        )?;
+        let summary_blocks_active: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM blocks WHERE namespace = ?1 AND kind = 'summary' AND status = 'active'",
+            params![namespace],
+            |r| r.get(0),
+        )?;
+
+        Ok(EngineStats {
+            namespace: namespace.to_string(),
+            active_memories: active_memories.max(0) as usize,
+            tombstoned_memories: tombstoned_memories.max(0) as usize,
+            total_keywords: total_keywords.max(0) as usize,
+            dead_keywords: dead_keywords.max(0) as usize,
+            keyword_blocks: keyword_blocks.max(0) as usize,
+            summary_blocks_sealed: summary_blocks_sealed.max(0) as usize,
+            summary_blocks_active: summary_blocks_active.max(0) as usize,
+            model_version: model_version.to_string(),
+            dynamic_capacity_threshold: threshold,
+        })
+    }
+
+    pub fn get_memory(&self, namespace: &str, memory_id: i64) -> Result<MemoryRecord> {
+        let conn = self.lock_conn();
+        Self::fetch_active_memory_inner(&conn, namespace, memory_id)?
+            .ok_or_else(|| HaroError::NotFound(format!("memory_id={memory_id}")))
+    }
+
+    // ---- Multi-Device Op-Log Sync Helpers ----
+
+    /// Return a stable persisted device ID for this database (generated once on first use using a full UUIDv7).
+    pub fn get_or_create_device_id(&self) -> Result<String> {
+        let conn = self.lock_conn();
+        if let Some(existing) = conn
+            .query_row(
+                "SELECT value FROM sync_meta WHERE key = 'device_id'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+        {
+            return Ok(existing);
+        }
+        let generated = format!("dev-{}", generate_uuid_v7());
+        conn.execute(
+            "INSERT OR IGNORE INTO sync_meta(key, value) VALUES('device_id', ?1)",
+            params![generated],
+        )?;
+        let final_id: String = conn.query_row(
+            "SELECT value FROM sync_meta WHERE key = 'device_id'",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(final_id)
+    }
+
+    pub fn get_sync_cursor(&self, file_rel_path: &str) -> Result<u64> {
+        let conn = self.lock_conn();
+        let offset: Option<i64> = conn
+            .query_row(
+                "SELECT byte_offset FROM sync_cursors WHERE file_rel_path = ?1",
+                params![file_rel_path],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(offset.unwrap_or(0).max(0) as u64)
+    }
+
+    pub fn set_sync_cursor(&self, file_rel_path: &str, byte_offset: u64) -> Result<()> {
+        let conn = self.lock_conn();
+        let off = i64::try_from(byte_offset).unwrap_or(i64::MAX);
+        conn.execute(
+            "INSERT INTO sync_cursors(file_rel_path, byte_offset, updated_at)
+             VALUES(?1, ?2, ?3)
+             ON CONFLICT(file_rel_path) DO UPDATE SET
+                byte_offset = excluded.byte_offset,
+                updated_at = excluded.updated_at",
+            params![file_rel_path, off, unix_now()],
+        )?;
+        Ok(())
+    }
+
+    pub fn mark_uuid_exported(&self, namespace: &str, uuid: &str) -> Result<()> {
+        let conn = self.lock_conn();
+        conn.execute(
+            "INSERT OR IGNORE INTO sync_exported_uuids(namespace, uuid) VALUES(?1, ?2)",
+            params![namespace, uuid],
+        )?;
+        Ok(())
+    }
+
+    pub fn mark_tombstone_exported(&self, namespace: &str, uuid: &str) -> Result<()> {
+        let conn = self.lock_conn();
+        conn.execute(
+            "INSERT OR IGNORE INTO sync_exported_tombstones(namespace, uuid) VALUES(?1, ?2)",
+            params![namespace, uuid],
+        )?;
+        Ok(())
+    }
+
+    /// List local tombstoned memories (including compacted tombstones preserved in
+    /// `sync_pending_tombstones`) whose tombstone has not yet been exported to the Op-Log.
+    /// Ensures tombstones created while offline or before `compact()` are reliably published.
+    pub fn list_unexported_tombstones(&self, namespace: &str) -> Result<Vec<(String, MemoryStatus)>> {
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "SELECT m.uuid, m.status
+             FROM memories m
+             WHERE m.namespace = ?1
+               AND m.status != 'active'
+               AND m.uuid IS NOT NULL AND m.uuid != ''
+               AND NOT EXISTS (
+                   SELECT 1 FROM sync_exported_tombstones e
+                   WHERE e.namespace = m.namespace AND e.uuid = m.uuid
+               )
+             UNION
+             SELECT p.target_uuid, p.status
+             FROM sync_pending_tombstones p
+             WHERE p.namespace = ?1
+               AND p.target_uuid != ''
+               AND NOT EXISTS (
+                   SELECT 1 FROM sync_exported_tombstones e
+                   WHERE e.namespace = p.namespace AND e.uuid = p.target_uuid
+               )",
+        )?;
+        let rows = stmt
+            .query_map(params![namespace], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    MemoryStatus::from_tombstone_str(&r.get::<_, String>(1)?),
+                ))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// List all local memories in `namespace` that have not yet been exported to the Op-Log,
+    /// along with their optional reserved `domain_id`.
+    pub fn list_unexported_memories(
+        &self,
+        namespace: &str,
+    ) -> Result<Vec<(MemoryRecord, Option<String>)>> {
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "SELECT m.id, COALESCE(m.uuid, ''), m.namespace, m.detail_content, m.detail_tokens,
+                    m.summary_content, m.summary_tokens, m.summary_block_id,
+                    m.source_id, m.event_time, m.status, m.access_count, m.created_at, m.updated_at,
+                    m.domain_id
+             FROM memories m
+             WHERE m.namespace = ?1
+               AND m.uuid IS NOT NULL AND m.uuid != ''
+               AND NOT EXISTS (
+                   SELECT 1 FROM sync_exported_uuids e
+                   WHERE e.namespace = m.namespace AND e.uuid = m.uuid
+               )
+             ORDER BY m.id ASC",
+        )?;
+        let mut records: Vec<(MemoryRecord, Option<String>)> = stmt
+            .query_map(params![namespace], |r| {
+                Ok((
+                    MemoryRecord {
+                        id: r.get(0)?,
+                        uuid: r.get(1)?,
+                        namespace: r.get(2)?,
+                        detail_content: r.get(3)?,
+                        detail_tokens: r.get::<_, i64>(4)?.max(0) as usize,
+                        summary_content: r.get(5)?,
+                        summary_tokens: r.get::<_, i64>(6)?.max(0) as usize,
+                        keywords: Vec::new(),
+                        summary_block_id: r.get(7)?,
+                        source_id: r.get(8)?,
+                        event_time: r.get(9)?,
+                        status: MemoryStatus::from_str(&r.get::<_, String>(10)?),
+                        access_count: r.get(11)?,
+                        created_at: r.get(12)?,
+                        updated_at: r.get(13)?,
+                    },
+                    r.get::<_, Option<String>>(14)?,
+                ))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+
+        let mut k_stmt = conn.prepare(
+            "SELECT k.text FROM keywords k
+             INNER JOIN memory_keywords mk ON k.kw_id = mk.kw_id
+             WHERE mk.memory_id = ?1 ORDER BY k.seq_no ASC",
+        )?;
+        for (rec, _) in &mut records {
+            rec.keywords = k_stmt
+                .query_map(params![rec.id], |r| r.get(0))?
+                .collect::<std::result::Result<Vec<String>, _>>()?;
+        }
+        Ok(records)
+    }
+
+    /// Idempotently apply a remote `Insert` operation from another device's Op-Log inside a single
+    /// `BEGIN IMMEDIATE` transaction (eliminating TOCTOU duplicate inserts & tombstone resurrection).
+    /// Appends strictly to the local active tail block (preserving local sealed blocks & KV caches),
+    /// and honors any out-of-order tombstone already buffered in `sync_pending_tombstones`.
+    /// Returns `Ok(true)` if newly inserted, or `Ok(false)` if this UUID was already present.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_remote_insert(
+        &self,
+        namespace: &str,
+        model_version: &str,
+        uuid: &str,
+        domain_id: Option<&str>,
+        detail_content: &str,
+        summary_content: &str,
+        keywords: &[String],
+        source_id: Option<&str>,
+        event_time: Option<&str>,
+        created_at: Option<i64>,
+        keyword_block_token_limit: usize,
+        summary_block_token_limit: usize,
+    ) -> Result<bool> {
+        let uuid = uuid.trim();
+        if uuid.is_empty() {
+            return Ok(false);
+        }
+
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let exists: Option<i64> = tx
+            .query_row(
+                "SELECT id FROM memories WHERE namespace = ?1 AND uuid = ?2",
+                params![namespace, uuid],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if exists.is_some() {
+            tx.execute(
+                "INSERT OR IGNORE INTO sync_exported_uuids(namespace, uuid) VALUES(?1, ?2)",
+                params![namespace, uuid],
+            )?;
+            tx.commit()?;
+            return Ok(false);
+        }
+
+        let pending_status: Option<MemoryStatus> = tx
+            .query_row(
+                "SELECT status FROM sync_pending_tombstones WHERE namespace = ?1 AND target_uuid = ?2",
+                params![namespace, uuid],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .map(|s| MemoryStatus::from_tombstone_str(&s));
+
+        let initial_status = pending_status.unwrap_or(MemoryStatus::Active);
+        Self::insert_memory_in_tx(
+            &tx,
+            namespace,
+            model_version,
+            uuid,
+            domain_id,
+            detail_content,
+            summary_content,
+            keywords,
+            source_id,
+            event_time,
+            initial_status,
+            created_at,
+            keyword_block_token_limit,
+            summary_block_token_limit,
+        )?;
+        tx.execute(
+            "INSERT OR IGNORE INTO sync_exported_uuids(namespace, uuid) VALUES(?1, ?2)",
+            params![namespace, uuid],
+        )?;
+
+        if pending_status.is_some() {
+            // Remote out-of-order tombstones were already marked in `sync_exported_tombstones` by
+            // `apply_remote_tombstone()`; leaving `sync_exported_tombstones` untouched here ensures
+            // locally compacted offline tombstones are still exported in Step 2.
+            tx.execute(
+                "DELETE FROM sync_pending_tombstones WHERE namespace = ?1 AND target_uuid = ?2",
+                params![namespace, uuid],
+            )?;
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Idempotently apply a remote `Tombstone` operation by global `target_uuid`.
+    /// If the target UUID has not arrived yet (out-of-order delivery across devices), buffers it in
+    /// `sync_pending_tombstones` so the eventual `Insert` arrives already tombstoned.
+    pub fn apply_remote_tombstone(
+        &self,
+        namespace: &str,
+        target_uuid: &str,
+        new_status: MemoryStatus,
+        ts: i64,
+    ) -> Result<bool> {
+        let target_uuid = target_uuid.trim();
+        if target_uuid.is_empty() {
+            return Ok(false);
+        }
+        let safe_status = if new_status == MemoryStatus::Active {
+            MemoryStatus::Deleted
+        } else {
+            new_status
+        };
+
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let row: Option<(i64, String)> = tx
+            .query_row(
+                "SELECT id, status FROM memories WHERE namespace = ?1 AND uuid = ?2",
+                params![namespace, target_uuid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+
+        match row {
+            Some((memory_id, cur_status)) => {
+                if cur_status != "active" {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO sync_exported_tombstones(namespace, uuid) VALUES(?1, ?2)",
+                        params![namespace, target_uuid],
+                    )?;
+                    tx.commit()?;
+                    return Ok(false);
+                }
+                tx.execute(
+                    "UPDATE memories SET status = ?1, updated_at = ?2 WHERE id = ?3",
+                    params![safe_status.as_str(), ts.max(unix_now()), memory_id],
+                )?;
+                tx.execute(
+                    "UPDATE keywords
+                     SET active_ref_count = MAX(0, active_ref_count - 1)
+                     WHERE kw_id IN (SELECT kw_id FROM memory_keywords WHERE memory_id = ?1)",
+                    params![memory_id],
+                )?;
+                tx.execute(
+                    "INSERT OR IGNORE INTO sync_exported_tombstones(namespace, uuid) VALUES(?1, ?2)",
+                    params![namespace, target_uuid],
+                )?;
+                tx.commit()?;
+                Ok(true)
+            }
+            None => {
+                tx.execute(
+                    "INSERT INTO sync_pending_tombstones(namespace, target_uuid, status, ts)
+                     VALUES(?1, ?2, ?3, ?4)
+                     ON CONFLICT(namespace, target_uuid) DO UPDATE SET
+                        status = excluded.status,
+                        ts = MAX(sync_pending_tombstones.ts, excluded.ts)",
+                    params![namespace, target_uuid, safe_status.as_str(), ts],
+                )?;
+                tx.execute(
+                    "INSERT OR IGNORE INTO sync_exported_tombstones(namespace, uuid) VALUES(?1, ?2)",
+                    params![namespace, target_uuid],
+                )?;
+                tx.commit()?;
+                Ok(false)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_db_path(tag: &str) -> std::path::PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "haro_test_{tag}_{}_{nanos}.db",
+            std::process::id()
+        ))
+    }
+
+    fn cleanup_db(path: &Path) {
+        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+    }
+
+    #[test]
+    fn disk_persistence_reopen_preserves_metadata_blocks_and_tombstones() {
+        let path = temp_db_path("persist");
+        {
+            let store = MemoryStore::open(&path).unwrap();
+            let (m1, new1, _) = store
+                .insert_memory(
+                    "prod",
+                    "v1",
+                    "Full detail about Rust ownership.",
+                    "Rust ownership summary.",
+                    &["Rust".into(), "BorrowChecker".into()],
+                    Some("sess_1"),
+                    Some("2026-12-17 10:00"),
+                    4096,
+                    4096,
+                )
+                .unwrap();
+            assert_eq!(new1.len(), 2);
+            let (m2, _, _) = store
+                .insert_memory(
+                    "prod",
+                    "v1",
+                    "Outdated detail to delete.",
+                    "Outdated summary.",
+                    &["Legacy".into()],
+                    Some("sess_2"),
+                    Some("2026-12-17 11:00"),
+                    4096,
+                    4096,
+                )
+                .unwrap();
+            assert!(store
+                .tombstone_memory("prod", m2.id, MemoryStatus::Deleted)
+                .unwrap());
+            store.record_query_hits("prod", &[m1.id]).unwrap();
+        }
+
+        // Reopen from disk and verify everything survived
+        {
+            let store = MemoryStore::open(&path).unwrap();
+            let m1 = store.get_memory("prod", 1).unwrap();
+            assert_eq!(m1.source_id.as_deref(), Some("sess_1"));
+            assert_eq!(m1.event_time.as_deref(), Some("2026-12-17 10:00"));
+            assert_eq!(m1.access_count, 1);
+            assert_eq!(m1.keywords, vec!["Rust", "BorrowChecker"]);
+            // Tombstoned record must remain invisible
+            assert!(store.get_memory("prod", 2).is_err());
+
+            let st = store.stats("prod", "v1", 4096).unwrap();
+            assert_eq!(st.active_memories, 1);
+            assert_eq!(st.tombstoned_memories, 1);
+            assert_eq!(st.total_keywords, 3);
+            assert_eq!(st.dead_keywords, 1);
+        }
+        cleanup_db(&path);
+    }
+
+    #[test]
+    fn forward_migrates_legacy_db_without_source_id_or_event_time() {
+        let path = temp_db_path("legacy_mig");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "
+                CREATE TABLE blocks (
+                    block_id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                    namespace        TEXT NOT NULL,
+                    kind             TEXT NOT NULL,
+                    status           TEXT NOT NULL,
+                    total_tokens     INTEGER NOT NULL DEFAULT 0,
+                    created_at       INTEGER NOT NULL,
+                    kv_model_version TEXT NOT NULL,
+                    kv_tier          TEXT NOT NULL DEFAULT 'host_ram'
+                );
+                CREATE TABLE memories (
+                    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+                    namespace        TEXT NOT NULL,
+                    detail_content   TEXT NOT NULL,
+                    detail_tokens    INTEGER NOT NULL,
+                    summary_content  TEXT NOT NULL,
+                    summary_tokens   INTEGER NOT NULL,
+                    summary_block_id INTEGER NOT NULL,
+                    status           TEXT NOT NULL DEFAULT 'active',
+                    access_count     INTEGER NOT NULL DEFAULT 0,
+                    created_at       INTEGER NOT NULL,
+                    updated_at       INTEGER NOT NULL
+                );
+                ",
+            )
+            .unwrap();
+        }
+
+        // Opening via MemoryStore must migrate cleanly without error
+        let store = MemoryStore::open(&path).unwrap();
+        let (rec, _, _) = store
+            .insert_memory(
+                "default",
+                "v1",
+                "Migrated detail",
+                "Migrated summary",
+                &["Migration".into()],
+                Some("src_99"),
+                Some("2026-12-17"),
+                4096,
+                4096,
+            )
+            .unwrap();
+        let loaded = store.get_memory("default", rec.id).unwrap();
+        assert_eq!(loaded.source_id.as_deref(), Some("src_99"));
+        assert_eq!(loaded.event_time.as_deref(), Some("2026-12-17"));
+        cleanup_db(&path);
+    }
+
+    #[test]
+    fn namespace_isolation_prevents_cross_tenant_leakage() {
+        let store = MemoryStore::open_in_memory().unwrap();
+        let (ma, _, _) = store
+            .insert_memory(
+                "tenant_a",
+                "v1",
+                "Secret Alpha key",
+                "Alpha secret",
+                &["APIKey".into(), "Secret".into()],
+                Some("a1"),
+                None,
+                4096,
+                4096,
+            )
+            .unwrap();
+        let (mb, _, _) = store
+            .insert_memory(
+                "tenant_b",
+                "v1",
+                "Secret Beta key",
+                "Beta secret",
+                &["APIKey".into(), "Secret".into()],
+                Some("b1"),
+                None,
+                4096,
+                4096,
+            )
+            .unwrap();
+
+        // Cross-namespace get_memory fails
+        assert!(store.get_memory("tenant_b", ma.id).is_err());
+        assert!(store.get_memory("tenant_a", mb.id).is_err());
+
+        // Keyword lookup only sees own namespace
+        let hits_a = store
+            .lookup_memories_by_keywords("tenant_a", &[], &["apikey".into()])
+            .unwrap();
+        assert_eq!(hits_a.len(), 1);
+        assert_eq!(hits_a[0].0.id, ma.id);
+
+        // Tombstoning tenant_a does NOT affect tenant_b
+        assert!(store
+            .tombstone_memory("tenant_a", ma.id, MemoryStatus::Deleted)
+            .unwrap());
+        assert!(store.get_memory("tenant_b", mb.id).is_ok());
+        assert_eq!(store.stats("tenant_a", "v1", 4096).unwrap().active_memories, 0);
+        assert_eq!(store.stats("tenant_b", "v1", 4096).unwrap().active_memories, 1);
+    }
+
+    #[test]
+    fn keyword_normalization_dedup_and_monotonic_block_sealing() {
+        let store = MemoryStore::open_in_memory().unwrap();
+        // Force small keyword & summary blocks to exercise sealing
+        let (_, new1, _) = store
+            .insert_memory(
+                "ns",
+                "v1",
+                "Detail 1",
+                "Summary one with several words to fill block",
+                &["  PostgreSQL ".into(), "postgresql".into(), "".into(), "   ".into()],
+                None,
+                None,
+                16,
+                20,
+            )
+            .unwrap();
+        assert_eq!(new1, vec!["PostgreSQL"]);
+
+        // Reusing same normalized keyword must NOT mutate prefix
+        let (_, new2, sealed_sb) = store
+            .insert_memory(
+                "ns",
+                "v1",
+                "Detail 2",
+                "Summary two with enough tokens to seal block one",
+                &["POSTGRESQL".into()],
+                None,
+                None,
+                16,
+                20,
+            )
+            .unwrap();
+        assert!(new2.is_empty());
+        assert!(sealed_sb.is_some());
+
+        // Adding many new keywords forces keyword block sealing with strictly increasing seq_no
+        for i in 0..8 {
+            store
+                .insert_memory(
+                    "ns",
+                    "v1",
+                    &format!("Detail extra {i}"),
+                    &format!("Summary extra {i} with tokens"),
+                    &[format!("UniqueTopicKeyword_{i}")],
+                    None,
+                    None,
+                    16,
+                    20,
+                )
+                .unwrap();
+        }
+        let kw_blocks = store.list_blocks("ns", BlockKind::Keyword, 100, 0.25).unwrap();
+        assert!(kw_blocks.len() >= 2, "expected multiple keyword blocks");
+        let mut prev_seq = 0i64;
+        for blk in &kw_blocks {
+            let kws = store.keywords_in_block("ns", blk.block_id).unwrap();
+            for k in kws {
+                assert!(k.seq_no > prev_seq, "seq_no must be strictly monotonic");
+                prev_seq = k.seq_no;
+            }
+        }
+    }
+
+    #[test]
+    fn idle_compaction_cleans_dead_keywords_dirty_sealed_blocks_and_switches_model_version() {
+        let store = MemoryStore::open_in_memory().unwrap();
+        // Create 4 memories across small summary blocks (limit=18 tokens)
+        let mut ids = Vec::new();
+        for i in 0..4 {
+            let (m, _, _) = store
+                .insert_memory(
+                    "ns",
+                    "model-v1",
+                    &format!("Detail {i}"),
+                    &format!("Memory summary entry number {i} with enough tokens"),
+                    &[format!("Kw_{i}")],
+                    None,
+                    None,
+                    1024,
+                    18,
+                )
+                .unwrap();
+            ids.push(m.id);
+        }
+        // Tombstone 2 of 4 -> 50% dead keywords & dirty sealed blocks!
+        assert!(store
+            .tombstone_memory("ns", ids[0], MemoryStatus::Deleted)
+            .unwrap());
+        assert!(store
+            .tombstone_memory("ns", ids[1], MemoryStatus::Superseded)
+            .unwrap());
+
+        let rep = store
+            .compact("ns", "model-v2", 0.15, 0.20, 1024, 18)
+            .unwrap();
+        assert_eq!(rep.removed_dead_keywords, 2);
+        assert!(rep.rebuilt_keyword_blocks >= 1);
+        assert!(rep.compacted_summary_blocks >= 1);
+        assert!(rep.model_version_switched);
+
+        let st = store.stats("ns", "model-v2", 4096).unwrap();
+        assert_eq!(st.active_memories, 2);
+        assert_eq!(st.total_keywords, 2);
+        assert_eq!(st.dead_keywords, 0);
+        // Surviving memories still intact & searchable
+        assert!(store.get_memory("ns", ids[2]).is_ok());
+        assert!(store.get_memory("ns", ids[3]).is_ok());
+        let blocks = store.list_blocks("ns", BlockKind::Summary, 100, 0.25).unwrap();
+        assert!(blocks.iter().all(|b| b.kv_model_version == "model-v2"));
+    }
+
+    #[test]
+    fn hit_rate_sliding_window_and_feedback_jsonl_export() {
+        let store = MemoryStore::open_in_memory().unwrap();
+        let (m1, _, _) = store
+            .insert_memory(
+                "ns",
+                "v1",
+                "Hot block memory",
+                "Hot block memory summary with tokens to seal",
+                &["HotKw".into()],
+                None,
+                None,
+                1024,
+                16,
+            )
+            .unwrap();
+        let (m2, _, _) = store
+            .insert_memory(
+                "ns",
+                "v1",
+                "Cold block memory",
+                "Cold block memory summary with tokens to seal",
+                &["ColdKw".into()],
+                None,
+                None,
+                1024,
+                16,
+            )
+            .unwrap();
+        let (_m3, _, _) = store
+            .insert_memory(
+                "ns",
+                "v1",
+                "Active tail memory",
+                "Active tail summary",
+                &["TailKw".into()],
+                None,
+                None,
+                1024,
+                200,
+            )
+            .unwrap();
+
+        // Hit m1 in 4 queries, m2 in 0 queries
+        for _ in 0..4 {
+            store.record_query_hits("ns", &[m1.id]).unwrap();
+        }
+        let sblocks = store.list_blocks("ns", BlockKind::Summary, 10, 0.25).unwrap();
+        let b1 = sblocks.iter().find(|b| b.block_id == m1.summary_block_id).unwrap();
+        let b2 = sblocks.iter().find(|b| b.block_id == m2.summary_block_id).unwrap();
+        assert!(
+            b1.recent_hit_rate > b2.recent_hit_rate,
+            "hotter sealed block must have higher recent_hit_rate"
+        );
+        assert!((b1.recent_hit_rate - 1.0).abs() < 1e-4);
+
+        // Feedback recording + JSONL export
+        store
+            .record_feedback("ns", "query 1", &["HotKw".into()], m1.id, true)
+            .unwrap();
+        store
+            .record_feedback("ns", "query 2", &["ColdKw".into()], m2.id, false)
+            .unwrap();
+        let jsonl = store.export_feedback_jsonl("ns").unwrap();
+        let lines: Vec<&str> = jsonl.lines().collect();
+        assert_eq!(lines.len(), 2);
+        let row0: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+        let row1: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
+        assert_eq!(row0["adopted"], true);
+        assert_eq!(row1["adopted"], false);
+        assert_eq!(row0["memory_id"], m1.id);
+    }
+
+    #[test]
+    fn concurrent_multithreaded_sqlite_stress_test() {
+        let path = temp_db_path("mt_stress");
+        let store = Arc::new(MemoryStore::open(&path).unwrap());
+
+        let mut threads = Vec::new();
+        for tid in 0..12usize {
+            let st = store.clone();
+            threads.push(std::thread::spawn(move || {
+                for j in 0..15usize {
+                    let (rec, _, _) = st
+                        .insert_memory(
+                            "stress",
+                            "v1",
+                            &format!("Thread {tid} iteration {j} full detail content."),
+                            &format!("Thread {tid} iter {j} summary."),
+                            &[format!("Thread_{tid}"), format!("SharedTopic_{}", j % 5)],
+                            Some(&format!("sess_{tid}")),
+                            Some("2026-12-17"),
+                            256,
+                            256,
+                        )
+                        .unwrap();
+                    let hits = st
+                        .lookup_memories_by_keywords(
+                            "stress",
+                            &[],
+                            &[format!("Thread_{tid}")],
+                        )
+                        .unwrap();
+                    assert!(!hits.is_empty());
+                    if j % 5 == 0 {
+                        st.record_query_hits("stress", &[rec.id]).unwrap();
+                    }
+                    if j == 14 {
+                        assert!(st
+                            .tombstone_memory("stress", rec.id, MemoryStatus::Deleted)
+                            .unwrap());
+                    }
+                }
+            }));
+        }
+
+        for th in threads {
+            th.join().expect("worker thread must not panic");
+        }
+
+        let stats = store.stats("stress", "v1", 4096).unwrap();
+        // 12 threads * 15 inserts = 180 total, 12 tombstoned => 168 active
+        assert_eq!(stats.active_memories, 168);
+        assert_eq!(stats.tombstoned_memories, 12);
+        cleanup_db(&path);
+    }
+
+    #[test]
+    fn open_auto_creates_parent_dirs_and_expands_nested_tilde_paths() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "haro_nested_dir_test_{}_{nanos}",
+            std::process::id()
+        ));
+        let nested_db = root.join("sub").join("deep").join("memory.db");
+        assert!(!root.exists());
+
+        let store = MemoryStore::open(&nested_db).unwrap();
+        assert!(nested_db.is_file());
+        drop(store);
+        let _ = std::fs::remove_dir_all(&root);
+
+        // Cross-platform nested tilde path normalization (both `/` and `\` segments)
+        let win_home = Path::new(r"C:\Users\Alice");
+        assert_eq!(
+            expand_tilde_with_home("~/.haro/data/memory.db", Some(win_home)),
+            win_home.join(".haro").join("data").join("memory.db")
+        );
+        assert_eq!(
+            expand_tilde_with_home(r"~\.haro\memory.db", Some(win_home)),
+            win_home.join(".haro").join("memory.db")
+        );
+    }
+
+    #[test]
+    fn schema_exposes_reserved_domain_id_and_domain_routes_table() {
+        let store = MemoryStore::open_in_memory().unwrap();
+        let (rec, _, _) = store
+            .insert_memory(
+                "default",
+                "v1",
+                "Sample memory with default NULL domain_id.",
+                "Sample summary.",
+                &["sample".into()],
+                None,
+                None,
+                4096,
+                4096,
+            )
+            .unwrap();
+
+        let conn = store.conn.lock().unwrap();
+        let domain_id: Option<String> = conn
+            .query_row(
+                "SELECT domain_id FROM memories WHERE id = ?1",
+                params![rec.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(domain_id.is_none());
+
+        let routes_table_exists: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'domain_routes'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(routes_table_exists, 1);
+    }
+}

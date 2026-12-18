@@ -1,0 +1,39 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/haro-mem-core",
+    "crates/haro-mem-ffi",
+    "crates/haro-mem-cli",
+    "crates/haro-mem-bench",
+    "crates/haro-mem-mcp",
+]
+
+[workspace.package]
+version = "0.3.0"
+edition = "2021"
+rust-version = "1.82"
+license = "Apache-2.0"
+repository = "https://github.com/harlliu/HaroMemory"
+keywords = ["llm", "agent", "memory", "mcp", "kv-cache"]
+categories = ["database-implementations", "development-tools"]
+
+[workspace.dependencies]
+anyhow = "1.0"
+async-trait = "0.1"
+clap = { version = "4.5", features = ["derive", "env"] }
+futures-executor = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rusqlite = "0.32"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+tokio = { version = "1.43", features = ["rt-multi-thread", "macros", "time", "sync"] }
+uniffi = { version = "0.28" }
+
+[profile.mobile]
+inherits = "release"
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

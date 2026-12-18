@@ -1,0 +1,54 @@
+# Build & benchmark artifacts
+/target
+/data
+**/*.rs.bk
+*.profraw
+*.profdata
+
+# Local databases & sync logs
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite-journal
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+*.sqlite3-journal
+*.jsonl
+
+# Local secrets & private configs
+.env
+.env.*
+config.json
+*.local.json
+*.log
+
+# Python (embed_server.py)
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# OS & IDE / Xcode artifacts
+.DS_Store
+._*
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+.directory
+.vscode/
+.idea/
+*.iml
+*.swp
+*.swo
+*~
+xcuserdata/
+*.xcuserstate

@@ -1,0 +1,22 @@
+[package]
+name = "haro-mem-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "CLI for HaroMemory — vectorless, prefix-KV-cached on-device AI memory engine."
+
+[[bin]]
+name = "haro"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+haro-mem-core = { version = "0.3.0", path = "../haro-mem-core" }
+haro-mem-mcp = { version = "0.3.0", path = "../haro-mem-mcp" }
+serde_json.workspace = true
+tokio.workspace = true

@@ -1,0 +1,31 @@
+[package]
+name = "haro-mem-mcp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "HaroMemory MCP stdio server and OpenAI-compatible HTTP LLM adapter for Claude Code, Cursor, and local AI Agents."
+
+[lib]
+name = "haro_mem_mcp"
+path = "src/lib.rs"
+
+[[bin]]
+name = "haro-mcp"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+clap.workspace = true
+haro-mem-core = { version = "0.3.0", path = "../haro-mem-core" }
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["io-std", "io-util"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["net", "io-util"] }

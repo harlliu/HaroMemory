@@ -1,0 +1,19 @@
+[package]
+name = "haro-mem-bench"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "HaroMemory head-to-head benchmark suite (LoCoMo, LongMemEval-S, BM25 RAG, Dense Vector RAG, Uncached LLM Scan)."
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+haro-mem-core = { path = "../haro-mem-core" }
+haro-mem-mcp = { path = "../haro-mem-mcp" }
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true

@@ -1,0 +1,26 @@
+[package]
+name = "haro-mem-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "HaroMemory core: offline, zero-HTTP, vectorless prefix-KV-cached hierarchical memory kernel for on-device AI agents."
+
+[features]
+default = ["bundled-sqlite"]
+# Statically bundle SQLite via `rusqlite/bundled`. Disable (`default-features = false`)
+# to link against the host platform's existing `libsqlite3` (e.g. iOS/macOS `libsqlite3.tbd` or Android SQLite).
+bundled-sqlite = ["rusqlite/bundled"]
+
+[dependencies]
+async-trait.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
