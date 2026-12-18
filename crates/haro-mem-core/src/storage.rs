@@ -1,7 +1,10 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+static BACKUP_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 
@@ -84,6 +87,7 @@ use crate::types::{
 /// Plus sliding-window hit-rate tracking (`query_events`, `block_hits`) and distillation feedback logs.
 pub struct MemoryStore {
     conn: Mutex<Connection>,
+    db_path: Option<PathBuf>,
 }
 
 impl MemoryStore {
@@ -100,19 +104,19 @@ impl MemoryStore {
             }
         }
         let conn = Connection::open(&expanded)?;
-        Self::init_conn(conn)
+        Self::init_conn(conn, Some(expanded))
     }
 
     pub fn open_in_memory() -> Result<Self> {
         let conn = Connection::open_in_memory()?;
-        Self::init_conn(conn)
+        Self::init_conn(conn, None)
     }
 
     fn lock_conn(&self) -> MutexGuard<'_, Connection> {
         self.conn.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn init_conn(mut conn: Connection) -> Result<Self> {
+    fn init_conn(mut conn: Connection, db_path: Option<PathBuf>) -> Result<Self> {
         // Set busy_timeout FIRST so enabling WAL mode waits cleanly instead of failing with SQLITE_BUSY!
         conn.execute_batch(
             "
@@ -323,6 +327,7 @@ impl MemoryStore {
         )?;
         Ok(Self {
             conn: Mutex::new(conn),
+            db_path,
         })
     }
 
@@ -1101,6 +1106,167 @@ impl MemoryStore {
         } else {
             Ok(None)
         }
+    }
+
+    /// Paginated list of active memories in a namespace (ordered newest first: `updated_at DESC, id DESC`).
+    /// Caps `limit` at 500 per page to protect mobile/embedded callers from unbounded allocations.
+    pub fn list_active_memories(
+        &self,
+        namespace: &str,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<MemoryRecord>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let conn = self.lock_conn();
+        let capped_limit = limit.min(500) as i64;
+        let off = i64::try_from(offset).unwrap_or(i64::MAX);
+
+        let mut stmt = conn.prepare(
+            "SELECT id, COALESCE(uuid, ''), namespace, detail_content, detail_tokens,
+                    summary_content, summary_tokens, summary_block_id, source_id, event_time,
+                    status, access_count, created_at, updated_at
+             FROM memories
+             WHERE namespace = ?1 AND status = 'active'
+             ORDER BY updated_at DESC, id DESC
+             LIMIT ?2 OFFSET ?3",
+        )?;
+        let mut records: Vec<MemoryRecord> = stmt
+            .query_map(params![namespace, capped_limit, off], |r| {
+                Ok(MemoryRecord {
+                    id: r.get(0)?,
+                    uuid: r.get(1)?,
+                    namespace: r.get(2)?,
+                    detail_content: r.get(3)?,
+                    detail_tokens: r.get::<_, i64>(4)?.max(0) as usize,
+                    summary_content: r.get(5)?,
+                    summary_tokens: r.get::<_, i64>(6)?.max(0) as usize,
+                    keywords: Vec::new(),
+                    summary_block_id: r.get(7)?,
+                    source_id: r.get(8)?,
+                    event_time: r.get(9)?,
+                    status: MemoryStatus::from_str(&r.get::<_, String>(10)?),
+                    access_count: r.get(11)?,
+                    created_at: r.get(12)?,
+                    updated_at: r.get(13)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+
+        let mut k_stmt = conn.prepare(
+            "SELECT k.text FROM keywords k
+             INNER JOIN memory_keywords mk ON k.kw_id = mk.kw_id
+             WHERE mk.memory_id = ?1 ORDER BY k.seq_no ASC",
+        )?;
+        for rec in &mut records {
+            rec.keywords = k_stmt
+                .query_map(params![rec.id], |r| r.get(0))?
+                .collect::<std::result::Result<Vec<String>, _>>()?;
+        }
+        Ok(records)
+    }
+
+    /// Create a consistent, standalone, WAL-safe hot backup of this SQLite database using
+    /// `VACUUM INTO` staged through a temporary sibling file and atomically renamed into place.
+    pub fn backup_to<P: AsRef<Path>>(&self, dest_path: P) -> Result<()> {
+        let dest = expand_user_path(dest_path.as_ref());
+        if dest.as_os_str().is_empty() {
+            return Err(HaroError::Config(
+                "backup destination path must not be empty".to_string(),
+            ));
+        }
+        if dest.is_dir() {
+            return Err(HaroError::Config(format!(
+                "backup destination {} is a directory, expected a file path",
+                dest.display()
+            )));
+        }
+        if dest.to_str().is_none() {
+            return Err(HaroError::Config(format!(
+                "backup destination {} must be a valid UTF-8 path",
+                dest.display()
+            )));
+        }
+        let Some(file_name) = dest.file_name().and_then(|n| n.to_str()) else {
+            return Err(HaroError::Config(format!(
+                "backup destination {} must end with a file name",
+                dest.display()
+            )));
+        };
+
+        let parent_dir = dest
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        if !parent_dir.exists() {
+            std::fs::create_dir_all(parent_dir).map_err(|e| {
+                HaroError::Config(format!(
+                    "failed to create backup directory {}: {e}",
+                    parent_dir.display()
+                ))
+            })?;
+        }
+        if let Some(ref live_path) = self.db_path {
+            if let Ok(live_canon) = std::fs::canonicalize(live_path) {
+                let dest_canon = std::fs::canonicalize(&dest)
+                    .ok()
+                    .or_else(|| std::fs::canonicalize(parent_dir).ok().map(|p| p.join(file_name)));
+                if let Some(dc) = dest_canon {
+                    let live_str = live_canon.as_os_str();
+                    let forbidden = [
+                        live_canon.clone(),
+                        PathBuf::from(format!("{}-wal", live_str.to_string_lossy())),
+                        PathBuf::from(format!("{}-shm", live_str.to_string_lossy())),
+                        PathBuf::from(format!("{}-journal", live_str.to_string_lossy())),
+                    ];
+                    if forbidden.iter().any(|f| f == &dc) {
+                        return Err(HaroError::Config(format!(
+                            "backup destination {} must not point to the active live database or its SQLite sidecar files",
+                            dest.display()
+                        )));
+                    }
+                }
+            }
+        }
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let seq = BACKUP_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_name = format!(
+            ".{file_name}.haro_backup.{}.{nanos}.{seq}.tmp",
+            std::process::id()
+        );
+        let tmp_path = match dest.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent.join(tmp_name),
+            _ => PathBuf::from(tmp_name),
+        };
+        let Some(tmp_str) = tmp_path.to_str() else {
+            return Err(HaroError::Config(format!(
+                "backup temporary path {} must be valid UTF-8",
+                tmp_path.display()
+            )));
+        };
+
+        let vacuum_res = {
+            let conn = self.lock_conn();
+            conn.execute("VACUUM INTO ?1", params![tmp_str])
+        };
+        if let Err(e) = vacuum_res {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(e.into());
+        }
+
+        if let Err(e) = std::fs::rename(&tmp_path, &dest) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(HaroError::Config(format!(
+                "failed to finalize backup file {}: {e}",
+                dest.display()
+            )));
+        }
+        Ok(())
     }
 
     /// Record a completed recall query and increment access counts + sliding-window block hits.
@@ -2296,5 +2462,82 @@ mod tests {
             )
             .unwrap();
         assert_eq!(routes_table_exists, 1);
+    }
+
+    #[test]
+    fn list_active_memories_paginates_and_skips_tombstones() {
+        let store = MemoryStore::open_in_memory().unwrap();
+        let (r1, _, _) = store
+            .insert_memory("ns", "v1", "Detail 1", "Summary 1", &["k1".into()], None, None, 4096, 4096)
+            .unwrap();
+        let (r2, _, _) = store
+            .insert_memory("ns", "v1", "Detail 2", "Summary 2", &["k2".into()], None, None, 4096, 4096)
+            .unwrap();
+        let (r3, _, _) = store
+            .insert_memory("ns", "v1", "Detail 3", "Summary 3", &["k3".into()], None, None, 4096, 4096)
+            .unwrap();
+        let _ = store
+            .insert_memory("other", "v1", "Other", "Other", &["ko".into()], None, None, 4096, 4096)
+            .unwrap();
+
+        assert!(store.tombstone_memory("ns", r2.id, MemoryStatus::Deleted).unwrap());
+
+        assert!(store.list_active_memories("ns", 0, 0).unwrap().is_empty());
+        let page1 = store.list_active_memories("ns", 1, 0).unwrap();
+        assert_eq!(page1.len(), 1);
+        assert_eq!(page1[0].id, r3.id);
+        assert_eq!(page1[0].keywords, vec!["k3"]);
+
+        let page2 = store.list_active_memories("ns", 10, 1).unwrap();
+        assert_eq!(page2.len(), 1);
+        assert_eq!(page2[0].id, r1.id);
+        assert_eq!(page2[0].keywords, vec!["k1"]);
+    }
+
+    #[test]
+    fn backup_to_creates_consistent_wal_snapshot_and_guards_invalid_paths() {
+        let src_path = temp_db_path("backup_src");
+        let dst_path = temp_db_path("backup_dst");
+        let store = MemoryStore::open(&src_path).unwrap();
+        let (r1, _, _) = store
+            .insert_memory(
+                "default",
+                "v1",
+                "Persistent fact for WAL hot backup.",
+                "WAL backup summary.",
+                &["SQLite".into(), "WAL".into()],
+                Some("sess_1"),
+                Some("2026-12-18"),
+                4096,
+                4096,
+            )
+            .unwrap();
+
+        // Guardrails: empty path, directory path, and live DB + WAL/SHM/journal sidecars are rejected
+        assert!(store.backup_to("").is_err());
+        assert!(store.backup_to(std::env::temp_dir()).is_err());
+        assert!(store.backup_to(&src_path).is_err());
+        assert!(store.backup_to(format!("{}-wal", src_path.display())).is_err());
+        assert!(store.backup_to(format!("{}-shm", src_path.display())).is_err());
+        assert!(store
+            .backup_to(format!("{}-journal", src_path.display()))
+            .is_err());
+
+        // Hot-backup while live DB is still open in WAL mode
+        store.backup_to(&dst_path).unwrap();
+        // Overwriting an existing backup file atomically also succeeds
+        store.backup_to(&dst_path).unwrap();
+
+        let restored = MemoryStore::open(&dst_path).unwrap();
+        let listed = restored.list_active_memories("default", 10, 0).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, r1.id);
+        assert_eq!(listed[0].detail_content, "Persistent fact for WAL hot backup.");
+        assert_eq!(listed[0].keywords, vec!["SQLite", "WAL"]);
+
+        drop(restored);
+        drop(store);
+        cleanup_db(&src_path);
+        cleanup_db(&dst_path);
     }
 }

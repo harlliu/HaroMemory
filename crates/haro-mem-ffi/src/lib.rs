@@ -184,6 +184,21 @@ pub struct FfiRecalledItem {
     pub event_time: Option<String>,
 }
 
+fn to_ffi_record(rec: haro_mem_core::MemoryRecord) -> FfiMemoryRecord {
+    FfiMemoryRecord {
+        memory_id: rec.id,
+        uuid: rec.uuid,
+        namespace: rec.namespace,
+        detail: rec.detail_content,
+        summary: rec.summary_content,
+        keywords: rec.keywords,
+        source_id: rec.source_id,
+        event_time: rec.event_time,
+        created_at: rec.created_at,
+        updated_at: rec.updated_at,
+    }
+}
+
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct FfiMemoryRecord {
     pub memory_id: i64,
@@ -355,18 +370,22 @@ impl HaroMemory {
 
     pub fn get_memory(&self, memory_id: i64) -> Result<FfiMemoryRecord, FfiHaroError> {
         let rec = self.engine.get_memory(memory_id)?;
-        Ok(FfiMemoryRecord {
-            memory_id: rec.id,
-            uuid: rec.uuid,
-            namespace: rec.namespace,
-            detail: rec.detail_content,
-            summary: rec.summary_content,
-            keywords: rec.keywords,
-            source_id: rec.source_id,
-            event_time: rec.event_time,
-            created_at: rec.created_at,
-            updated_at: rec.updated_at,
-        })
+        Ok(to_ffi_record(rec))
+    }
+
+    /// Paginated list of active memories (newest first, max 500 per page) for mobile Settings UI.
+    pub fn list_memories(
+        &self,
+        limit: u32,
+        offset: u32,
+    ) -> Result<Vec<FfiMemoryRecord>, FfiHaroError> {
+        let recs = self.engine.list_memories(limit as usize, offset as usize)?;
+        Ok(recs.into_iter().map(to_ffi_record).collect())
+    }
+
+    /// Create a consistent, standalone, WAL-safe hot backup at `dest_path` (`VACUUM INTO`).
+    pub fn backup_to(&self, dest_path: String) -> Result<(), FfiHaroError> {
+        Ok(self.engine.backup_to(dest_path)?)
     }
 
     pub fn forget(&self, memory_id: i64) -> Result<bool, FfiHaroError> {
@@ -542,6 +561,21 @@ mod tests {
         assert_eq!(st.namespace, "mobile_ios");
         assert_eq!(st.active_memories, 1);
 
+        // 5. Paginated list_memories() & WAL-safe hot backup_to()
+        let listed = mem.list_memories(20, 0).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].memory_id, 1);
+        assert!(mem.list_memories(20, 1).unwrap().is_empty());
+
+        let backup_path = std::env::temp_dir().join(format!(
+            "haro_ffi_backup_{}_{nanos}.db",
+            std::process::id()
+        ));
+        mem.backup_to(backup_path.to_string_lossy().to_string())
+            .unwrap();
+        assert!(backup_path.is_file());
+
+        let _ = std::fs::remove_file(&backup_path);
         let _ = std::fs::remove_dir_all(&sync_dir);
         let _ = std::fs::remove_file(&db_path);
         let _ = std::fs::remove_file(format!("{}-wal", db_path.display()));

@@ -133,7 +133,7 @@ HARO_API_KEY="your-api-key" cargo run --release -p haro-mem-bench --bin haro_eva
 ## 快速开始
 
 ```bash
-# 1. 运行全部 52 项确定性稳定与容错单测（无需 GPU 或 API Key）
+# 1. 运行全部 54 项确定性稳定与容错单测（无需 GPU 或 API Key）
 cargo test --workspace
 
 # 2. 通过统一 `remember` 接口写入单条文本或多轮会话（自动读取 ~/.haro/config.json 或 HARO_* 环境变量）
@@ -168,13 +168,13 @@ cargo run -p haro-mem-cli -- recall "高峰期数据库连接池耗尽是怎么�
 
 **方式 A — 直接下载预编译二进制（推荐，无需安装 Rust）：**
 
-前往 [GitHub Releases](https://github.com/harlliu/HaroMemory/releases) 下载对应平台的预编译包（内含 `haro-mcp`、`haro` CLI 及 `.sha256` 校验文件），支持 **macOS Apple Silicon（`aarch64-apple-darwin`）**、**macOS Intel（`x86_64-apple-darwin`）**、**Linux（`x86_64` / `aarch64`）** 与 **Windows（`x86_64-pc-windows-msvc`）**：
+前往 [GitHub Releases](https://github.com/harlliu/HaroMemory/releases) 下载对应平台的预编译包（内含 `haro-mcp`、`haro` CLI 及 `.sha256` 校验文件），支持 **macOS Apple Silicon（`aarch64-apple-darwin`）**、**macOS Intel（`x86_64-apple-darwin`）**、**Linux（`x86_64` / `aarch64`，含 Alpine/容器可用的静态 `musl` 版本）** 与 **Windows（`x86_64-pc-windows-msvc`）**：
 
 ```bash
 # 示例：macOS Apple Silicon（Intel Mac 或 Linux 替换为对应平台包名即可）
-curl -fLO https://github.com/harlliu/HaroMemory/releases/latest/download/haro-mcp-v0.3.0-aarch64-apple-darwin.tar.gz
-tar -xzf haro-mcp-v0.3.0-aarch64-apple-darwin.tar.gz
-rm -f /opt/homebrew/bin/haro-mcp && install -m 755 haro-mcp-v0.3.0-aarch64-apple-darwin/haro-mcp /opt/homebrew/bin/haro-mcp
+curl -fLO https://github.com/harlliu/HaroMemory/releases/download/v0.3.1/haro-mcp-v0.3.1-aarch64-apple-darwin.tar.gz
+tar -xzf haro-mcp-v0.3.1-aarch64-apple-darwin.tar.gz
+rm -f /opt/homebrew/bin/haro-mcp && install -m 755 haro-mcp-v0.3.1-aarch64-apple-darwin/haro-mcp /opt/homebrew/bin/haro-mcp
 ```
 
 **方式 B — 从源码编译：**
@@ -293,7 +293,7 @@ let memory = try HaroMemory(
 )
 ```
 
-- **iOS / macOS（Swift）**：编译 `aarch64-apple-ios` 与 `aarch64-apple-darwin` 目标，打包为 `XCFramework` 并通过 UniFFI 生成 Swift 绑定。
+- **iOS / macOS（Swift）**：可直接从 [GitHub Releases](https://github.com/harlliu/HaroMemory/releases) 下载预编译 `HaroMemoryFFI-<tag>.xcframework.zip`（含 `aarch64-apple-ios` + `aarch64-apple-ios-sim` 双架构与 `haro_mem_ffi.swift` 绑定），或通过 `cargo run -p haro-mem-ffi --features bindgen-cli --bin uniffi-bindgen` 自行生成。
 - **Android（Kotlin）**：通过 `cargo-ndk` 编译 `arm64-v8a`，并用 `llama.cpp` Vulkan、Android AICore 或 `OkHttp` 实现 `FfiLlmBackend`。
 
 ---

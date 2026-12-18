@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag name (e.g. v0.3.0)"
+        description: "Release tag name (e.g. v0.3.1)"
         required: true
-        default: "v0.3.0"
+        default: "v0.3.1"
 
 permissions:
   contents: write
@@ -28,14 +28,28 @@ jobs:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             archive: tar.gz
+            musl: false
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            archive: tar.gz
+            musl: true
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             archive: tar.gz
+            musl: false
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            archive: tar.gz
+            musl: true
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             archive: zip
+            musl: false
     steps:
       - uses: actions/checkout@v4
+      - name: Install musl-tools (static Alpine / Linux sandbox builds)
+        if: matrix.musl == true
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -51,7 +65,16 @@ jobs:
           fi
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
       - name: Build haro-mcp & haro (release)
-        run: cargo build --release --locked --target ${{ matrix.target }} -p haro-mem-mcp --bin haro-mcp -p haro-mem-cli --bin haro
+        shell: bash
+        run: |
+          if [ "${{ matrix.musl }}" = "true" ]; then
+            TARGET_UNDER="${{ matrix.target }}"
+            TARGET_UNDER="${TARGET_UNDER//-/_}"
+            TARGET_UPPER=$(echo "${TARGET_UNDER}" | tr '[:lower:]' '[:upper:]')
+            export "CC_${TARGET_UNDER}=musl-gcc"
+            export "CARGO_TARGET_${TARGET_UPPER}_LINKER=musl-gcc"
+          fi
+          cargo build --release --locked --target ${{ matrix.target }} -p haro-mem-mcp --bin haro-mcp -p haro-mem-cli --bin haro
       - name: Package Unix archive
         if: matrix.archive == 'tar.gz'
         shell: bash
@@ -113,15 +136,15 @@ jobs:
           generate_release_notes: true
           files: artifacts/*
 
-  build-and-attach-macos:
-    name: Build & Attach macOS Binaries (arm64 + x86_64)
+  build-and-attach-apple:
+    name: Build & Attach macOS Binaries + iOS XCFramework
     needs: [publish-release]
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-apple-darwin,x86_64-apple-darwin
+          targets: aarch64-apple-darwin,x86_64-apple-darwin,aarch64-apple-ios,aarch64-apple-ios-sim
       - uses: Swatinem/rust-cache@v2
       - name: Determine release tag
         id: meta
@@ -133,7 +156,7 @@ jobs:
             TAG="${GITHUB_REF_NAME}"
           fi
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
-      - name: Build & Package macOS arm64 + x86_64
+      - name: Build & Package macOS arm64 + x86_64 (haro-mcp & haro)
         shell: bash
         run: |
           mkdir -p dist
@@ -148,10 +171,42 @@ jobs:
             tar -C dist -czf "dist/${NAME}.tar.gz" "${NAME}"
             (cd dist && shasum -a 256 "${NAME}.tar.gz" > "${NAME}.tar.gz.sha256")
           done
-      - name: Attach macOS Release Assets
+      - name: Build & Package iOS XCFramework (arm64 + arm64-sim, system libsqlite3) + Swift Bindings
+        shell: bash
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          cargo build --release --locked -p haro-mem-ffi --lib
+          cargo run --release --locked -p haro-mem-ffi --features bindgen-cli --bin uniffi-bindgen -- \
+            generate --library target/release/libharo_mem_ffi.dylib --language swift --out-dir dist/swift-gen
+
+          mkdir -p dist/xcf-headers
+          cp dist/swift-gen/haro_mem_ffiFFI.h dist/xcf-headers/
+          cp dist/swift-gen/haro_mem_ffiFFI.modulemap dist/xcf-headers/module.modulemap
+
+          for TARGET in aarch64-apple-ios aarch64-apple-ios-sim; do
+            cargo rustc --profile mobile --locked --target "${TARGET}" \
+              -p haro-mem-ffi --no-default-features --lib --crate-type=staticlib
+          done
+
+          STAGE="dist/HaroMemoryFFI-${TAG}"
+          mkdir -p "${STAGE}"
+          xcodebuild -create-xcframework \
+            -library target/aarch64-apple-ios/mobile/libharo_mem_ffi.a \
+            -headers dist/xcf-headers \
+            -library target/aarch64-apple-ios-sim/mobile/libharo_mem_ffi.a \
+            -headers dist/xcf-headers \
+            -output "${STAGE}/HaroMemoryFFI.xcframework"
+
+          cp dist/swift-gen/haro_mem_ffi.swift "${STAGE}/"
+          cp LICENSE NOTICE.md "${STAGE}/"
+          (cd dist && zip -qry "HaroMemoryFFI-${TAG}.xcframework.zip" "HaroMemoryFFI-${TAG}")
+          (cd dist && shasum -a 256 "HaroMemoryFFI-${TAG}.xcframework.zip" > "HaroMemoryFFI-${TAG}.xcframework.zip.sha256")
+      - name: Attach Apple Release Assets
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.meta.outputs.tag }}
           files: |
             dist/*.tar.gz
             dist/*.tar.gz.sha256
+            dist/*.xcframework.zip
+            dist/*.xcframework.zip.sha256

@@ -13,15 +13,22 @@ description = "HaroMemory UniFFI cross-platform mobile SDK (Swift/macOS/iOS, Kot
 crate-type = ["cdylib", "staticlib", "rlib"]
 name = "haro_mem_ffi"
 
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"
+required-features = ["bindgen-cli"]
+
 [features]
 default = ["bundled-sqlite"]
 # Statically bundle SQLite. Disable (`--no-default-features`) on iOS/Android to link
 # against the platform's existing `libsqlite3` and shrink mobile binary size.
 bundled-sqlite = ["haro-mem-core/bundled-sqlite"]
+# Optional host-only CLI helper to generate Swift/Kotlin/Python bindings matching the exact uniffi version.
+bindgen-cli = ["uniffi/cli"]
 
 [dependencies]
 async-trait.workspace = true
 futures-executor.workspace = true
-haro-mem-core = { version = "0.3.0", path = "../haro-mem-core", default-features = false }
+haro-mem-core = { version = "0.3.1", path = "../haro-mem-core", default-features = false }
 thiserror.workspace = true
 uniffi.workspace = true

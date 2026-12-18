@@ -133,7 +133,7 @@ Read Path (recall):
 ## Quick Start
 
 ```bash
-# 1. Run all 52 deterministic unit & stability tests (no GPU or API key required)
+# 1. Run all 54 deterministic unit & stability tests (no GPU or API key required)
 cargo test --workspace
 
 # 2. Store a note or multi-turn session via unified `remember` (reads ~/.haro/config.json or HARO_* env vars)
@@ -168,13 +168,13 @@ cargo run -p haro-mem-cli -- recall "How did we fix peak-hour database connectio
 
 **Option A — Download Prebuilt Binary (recommended, no Rust required):**
 
-Grab the prebuilt archive (includes both `haro-mcp` and `haro` CLI + `.sha256` checksums) from [GitHub Releases](https://github.com/harlliu/HaroMemory/releases) for **macOS Apple Silicon (`aarch64-apple-darwin`)**, **macOS Intel (`x86_64-apple-darwin`)**, **Linux (`x86_64` / `aarch64`)**, or **Windows (`x86_64-pc-windows-msvc`)**:
+Grab the prebuilt archive (includes both `haro-mcp` and `haro` CLI + `.sha256` checksums) from [GitHub Releases](https://github.com/harlliu/HaroMemory/releases) for **macOS Apple Silicon (`aarch64-apple-darwin`)**, **macOS Intel (`x86_64-apple-darwin`)**, **Linux (`x86_64` / `aarch64`, glibc & static `musl` for Alpine/containers)**, or **Windows (`x86_64-pc-windows-msvc`)**:
 
 ```bash
 # Example: macOS Apple Silicon (replace version/target for Intel macOS or Linux)
-curl -fLO https://github.com/harlliu/HaroMemory/releases/latest/download/haro-mcp-v0.3.0-aarch64-apple-darwin.tar.gz
-tar -xzf haro-mcp-v0.3.0-aarch64-apple-darwin.tar.gz
-rm -f /opt/homebrew/bin/haro-mcp && install -m 755 haro-mcp-v0.3.0-aarch64-apple-darwin/haro-mcp /opt/homebrew/bin/haro-mcp
+curl -fLO https://github.com/harlliu/HaroMemory/releases/download/v0.3.1/haro-mcp-v0.3.1-aarch64-apple-darwin.tar.gz
+tar -xzf haro-mcp-v0.3.1-aarch64-apple-darwin.tar.gz
+rm -f /opt/homebrew/bin/haro-mcp && install -m 755 haro-mcp-v0.3.1-aarch64-apple-darwin/haro-mcp /opt/homebrew/bin/haro-mcp
 ```
 
 **Option B — Build from Source:**
@@ -293,7 +293,7 @@ let memory = try HaroMemory(
 )
 ```
 
-- **iOS / macOS (Swift)**: Build for `aarch64-apple-ios` & `aarch64-apple-darwin`, package as an `XCFramework`, and generate Swift bindings via UniFFI.
+- **iOS / macOS (Swift)**: Download the prebuilt `HaroMemoryFFI-<tag>.xcframework.zip` (`aarch64-apple-ios` + `aarch64-apple-ios-sim` + generated `haro_mem_ffi.swift`) from [GitHub Releases](https://github.com/harlliu/HaroMemory/releases), or build from source via `cargo run -p haro-mem-ffi --features bindgen-cli --bin uniffi-bindgen`.
 - **Android (Kotlin)**: Build via `cargo-ndk` for `arm64-v8a` and implement `FfiLlmBackend` with `llama.cpp` Vulkan, Android AICore, or `OkHttp`.
 
 ---

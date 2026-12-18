@@ -1298,6 +1298,19 @@ impl HaroEngine {
         self.pull_remote_if_enabled();
         self.store.get_memory(&self.config.namespace, memory_id)
     }
+
+    /// Paginated list of active memories in this namespace (newest first).
+    pub fn list_memories(&self, limit: usize, offset: usize) -> Result<Vec<MemoryRecord>> {
+        self.pull_remote_if_enabled();
+        self.store
+            .list_active_memories(&self.config.namespace, limit, offset)
+    }
+
+    /// Create a consistent, standalone, WAL-safe hot backup of this database via `VACUUM INTO`.
+    pub fn backup_to<P: AsRef<Path>>(&self, dest_path: P) -> Result<()> {
+        self.pull_remote_if_enabled();
+        self.store.backup_to(dest_path)
+    }
 }
 
 struct SessionWindow {
