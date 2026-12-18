@@ -1,0 +1,17 @@
+.git
+.github
+target
+data
+scripts
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.sqlite*
+*.jsonl
+*.log
+.DS_Store
+.env
+.env.*
+config.json
+*.local.json
