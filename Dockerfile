@@ -28,4 +28,4 @@ WORKDIR /data
 ENV HARO_DB=/data/memory.db
 VOLUME ["/data"]
 
-ENTRYPOINT ["/usr/local/bin/haro-mcp"]
+CMD ["/usr/local/bin/haro-mcp"]
