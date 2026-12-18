@@ -1,0 +1,36 @@
+name: macOS & iOS CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  macos-ios:
+    name: macOS Test & iOS arm64 Check
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: aarch64-apple-ios
+      - uses: Swatinem/rust-cache@v2
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Run unit & stability tests
+        run: cargo test --workspace
+      - name: Check iOS arm64 target (haro-mem-ffi --no-default-features)
+        run: cargo check --target aarch64-apple-ios -p haro-mem-ffi --no-default-features
