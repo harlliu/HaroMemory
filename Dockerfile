@@ -12,6 +12,12 @@ RUN cargo build --release --locked -p haro-mem-mcp --bin haro-mcp -p haro-mem-cl
 
 FROM debian:bookworm-slim
 
+LABEL org.opencontainers.image.title="HaroMemory" \
+      org.opencontainers.image.description="Vectorless long-term memory MCP server for AI agents in Rust with single-file SQLite storage." \
+      org.opencontainers.image.source="https://github.com/harlliu/HaroMemory" \
+      org.opencontainers.image.licenses="Apache-2.0" \
+      io.modelcontextprotocol.server.name="io.github.harlliu/haromemory"
+
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/* \

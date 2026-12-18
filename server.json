@@ -1,0 +1,57 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.harlliu/haromemory",
+  "title": "HaroMemory",
+  "description": "Vectorless long-term memory MCP server for AI agents in Rust with single-file SQLite storage.",
+  "websiteUrl": "https://github.com/harlliu/HaroMemory",
+  "repository": {
+    "url": "https://github.com/harlliu/HaroMemory",
+    "source": "github"
+  },
+  "version": "0.3.1",
+  "packages": [
+    {
+      "registryType": "oci",
+      "identifier": "ghcr.io/harlliu/haromemory:0.3.1",
+      "runtimeHint": "docker",
+      "transport": {
+        "type": "stdio"
+      },
+      "environmentVariables": [
+        {
+          "name": "HARO_BASE_URL",
+          "description": "OpenAI-compatible LLM API base URL (e.g. https://api.deepseek.com/v1 or http://host.docker.internal:11434/v1).",
+          "isRequired": true,
+          "isSecret": false,
+          "placeholder": "https://api.deepseek.com/v1"
+        },
+        {
+          "name": "HARO_API_KEY",
+          "description": "Bearer API key for the LLM endpoint (optional for local Ollama/oMLX servers).",
+          "isRequired": false,
+          "isSecret": true
+        },
+        {
+          "name": "HARO_WRITER_MODEL",
+          "description": "LLM model name used for memory extraction and recall (e.g. deepseek-chat or qwen3.5).",
+          "isRequired": true,
+          "isSecret": false,
+          "placeholder": "deepseek-chat"
+        },
+        {
+          "name": "HARO_COMPARE_MODEL",
+          "description": "Optional lighter LLM model for keyword routing and fallback scan (defaults to HARO_WRITER_MODEL).",
+          "isRequired": false,
+          "isSecret": false
+        },
+        {
+          "name": "HARO_NAMESPACE",
+          "description": "Optional isolation namespace for multi-agent or multi-tenant memory.",
+          "isRequired": false,
+          "isSecret": false,
+          "default": "default"
+        }
+      ]
+    }
+  ]
+}
