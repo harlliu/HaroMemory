@@ -3,6 +3,7 @@
 **Vectorless, Prefix-KV-Cached Hierarchical Memory Engine for On-Device AI Agents (Mac, iOS, Android)**
 
 [![CI](https://github.com/harlliu/HaroMemory/actions/workflows/ci.yml/badge.svg)](https://github.com/harlliu/HaroMemory/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/harlliu/HaroMemory)](https://github.com/harlliu/HaroMemory/releases)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](./LICENSE)
 [![Patent Pending](https://img.shields.io/badge/Patent-CN2026120425789-green.svg)](./NOTICE.md)
 [![Rust](https://img.shields.io/badge/Rust-Core_%2B_UniFFI-orange.svg)](#architecture)
@@ -165,7 +166,18 @@ cargo run -p haro-mem-cli -- recall "How did we fix peak-hour database connectio
 
 ## MCP Server (`haro-mcp`) — Plug into Claude Code / Cursor / Agents
 
-Build the native Rust MCP stdio binary:
+**Option A — Download Prebuilt Binary (recommended, no Rust required):**
+
+Grab the prebuilt archive (includes both `haro-mcp` and `haro` CLI + `.sha256` checksums) from [GitHub Releases](https://github.com/harlliu/HaroMemory/releases) for **macOS Apple Silicon (`aarch64-apple-darwin`)**, **macOS Intel (`x86_64-apple-darwin`)**, **Linux (`x86_64` / `aarch64`)**, or **Windows (`x86_64-pc-windows-msvc`)**:
+
+```bash
+# Example: macOS Apple Silicon (replace version/target for Intel macOS or Linux)
+curl -fLO https://github.com/harlliu/HaroMemory/releases/latest/download/haro-mcp-v0.3.0-aarch64-apple-darwin.tar.gz
+tar -xzf haro-mcp-v0.3.0-aarch64-apple-darwin.tar.gz
+rm -f /opt/homebrew/bin/haro-mcp && install -m 755 haro-mcp-v0.3.0-aarch64-apple-darwin/haro-mcp /opt/homebrew/bin/haro-mcp
+```
+
+**Option B — Build from Source:**
 
 ```bash
 cargo build --release -p haro-mem-mcp

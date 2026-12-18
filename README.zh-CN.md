@@ -3,6 +3,7 @@
 **面向端侧 AI Agent（Mac、iOS、Android）的无向量、前缀 KV Cache 原生分层记忆引擎**
 
 [![CI](https://github.com/harlliu/HaroMemory/actions/workflows/ci.yml/badge.svg)](https://github.com/harlliu/HaroMemory/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/harlliu/HaroMemory)](https://github.com/harlliu/HaroMemory/releases)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](./LICENSE)
 [![Patent Pending](https://img.shields.io/badge/Patent-CN2026120425789-green.svg)](./NOTICE.md)
 [![Rust](https://img.shields.io/badge/Rust-Core_%2B_UniFFI-orange.svg)](#架构设计)
@@ -165,7 +166,18 @@ cargo run -p haro-mem-cli -- recall "高峰期数据库连接池耗尽是怎么�
 
 ## MCP 服务器（`haro-mcp`）—— 接入 Claude Code / Cursor / Agent
 
-编译原生 Rust MCP 二进制：
+**方式 A — 直接下载预编译二进制（推荐，无需安装 Rust）：**
+
+前往 [GitHub Releases](https://github.com/harlliu/HaroMemory/releases) 下载对应平台的预编译包（内含 `haro-mcp`、`haro` CLI 及 `.sha256` 校验文件），支持 **macOS Apple Silicon（`aarch64-apple-darwin`）**、**macOS Intel（`x86_64-apple-darwin`）**、**Linux（`x86_64` / `aarch64`）** 与 **Windows（`x86_64-pc-windows-msvc`）**：
+
+```bash
+# 示例：macOS Apple Silicon（Intel Mac 或 Linux 替换为对应平台包名即可）
+curl -fLO https://github.com/harlliu/HaroMemory/releases/latest/download/haro-mcp-v0.3.0-aarch64-apple-darwin.tar.gz
+tar -xzf haro-mcp-v0.3.0-aarch64-apple-darwin.tar.gz
+rm -f /opt/homebrew/bin/haro-mcp && install -m 755 haro-mcp-v0.3.0-aarch64-apple-darwin/haro-mcp /opt/homebrew/bin/haro-mcp
+```
+
+**方式 B — 从源码编译：**
 
 ```bash
 cargo build --release -p haro-mem-mcp
