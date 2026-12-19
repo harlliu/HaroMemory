@@ -8,11 +8,11 @@
     "url": "https://github.com/harlliu/HaroMemory",
     "source": "github"
   },
-  "version": "0.3.1",
+  "version": "0.3.2",
   "packages": [
     {
       "registryType": "oci",
-      "identifier": "ghcr.io/harlliu/haromemory:0.3.1",
+      "identifier": "ghcr.io/harlliu/haromemory:0.3.2",
       "runtimeHint": "docker",
       "transport": {
         "type": "stdio"
