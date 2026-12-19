@@ -162,6 +162,11 @@ impl HaroEngine {
         &self.config
     }
 
+    /// Returns `true` when multi-device Op-Log synchronization is actively enabled.
+    pub fn is_sync_enabled(&self) -> bool {
+        self.sync.is_some()
+    }
+
     /// Explicitly run bidirectional Op-Log synchronization (pull remote ops & export any unexported local ops).
     /// Safe no-op when `config.sync_dir` is `None`.
     pub fn sync(&self) -> Result<SyncReport> {
@@ -288,6 +293,10 @@ impl HaroEngine {
                 .filter(|s| !s.is_empty());
 
             // Stage normalized candidate memories for this window
+            let valid_items_in_window = items
+                .iter()
+                .filter(|item| !item.detail.trim().is_empty() && !item.summary.trim().is_empty())
+                .count();
             let mut prepared: Vec<(String, String, Vec<String>)> = Vec::new();
             for item in items {
                 if stored.len() + prepared.len() >= max_memories
@@ -306,9 +315,11 @@ impl HaroEngine {
                 // this window's turn range, so assistant details survive without cross-window poisoning.
                 let detail = attach_verbatim_turns(
                     &base_detail,
+                    raw_detail.chars().count(),
                     &req.turns,
                     &item.turn_indices,
                     Some((window.start_turn, window.end_turn)),
+                    valid_items_in_window,
                 );
                 let summary = prepend_date_anchor(raw_summary, date_anchor);
 
@@ -558,6 +569,7 @@ impl HaroEngine {
         summary: &str,
         keywords: &[String],
     ) -> Result<StoredMemory> {
+        self.pull_remote_if_enabled();
         self.remember_structured_inner(detail, summary, keywords, None, None, Instant::now())
     }
 
@@ -570,6 +582,7 @@ impl HaroEngine {
         source_id: Option<&str>,
         event_time: Option<&str>,
     ) -> Result<StoredMemory> {
+        self.pull_remote_if_enabled();
         self.remember_structured_inner(
             detail,
             summary,
@@ -1144,6 +1157,10 @@ impl HaroEngine {
                 Err(_) => Vec::new(),
             };
 
+            let valid_items_in_window = items
+                .iter()
+                .filter(|item| !item.detail.trim().is_empty() && !item.summary.trim().is_empty())
+                .count();
             for item in items {
                 if prepared.len() >= max_memories {
                     break;
@@ -1156,9 +1173,11 @@ impl HaroEngine {
                 let base_detail = prepend_date_anchor(raw_detail, existing_date);
                 let detail = attach_verbatim_turns(
                     &base_detail,
+                    raw_detail.chars().count(),
                     &req.turns,
                     &item.turn_indices,
                     Some((window.start_turn, window.end_turn)),
+                    valid_items_in_window,
                 );
                 let summary = prepend_date_anchor(raw_summary, existing_date);
                 let mut kws: Vec<String> = item
@@ -1416,11 +1435,20 @@ fn trim_middle_chars(s: &str, head_chars: usize, tail_chars: usize) -> String {
 /// cross-contaminating with Window 1's unrelated turns.
 fn attach_verbatim_turns(
     base_detail: &str,
+    raw_detail_chars: usize,
     turns: &[SessionTurn],
     turn_indices: &[usize],
     window_bounds: Option<(usize, usize)>,
+    extracted_in_window: usize,
 ) -> String {
     if turns.is_empty() || turn_indices.is_empty() {
+        return base_detail.to_string();
+    }
+
+    // When a single raw document/daily-log blob (`turns.len() == 1`) is split into multiple
+    // atomic memories, never stamp the entire monolithic blob onto every split memory: doing so
+    // causes N× storage/Op-Log amplification and cross-topic context pollution.
+    if turns.len() == 1 && extracted_in_window > 1 {
         return base_detail.to_string();
     }
 
@@ -1470,9 +1498,16 @@ fn attach_verbatim_turns(
         if trimmed.is_empty() {
             continue;
         }
-        // Skip verbatim echo if it's a single short turn already fully captured in base_detail
-        if turns.len() == 1 && base_detail.contains(trimmed) {
-            continue;
+        // Skip verbatim echo on concise single-turn notes already captured by raw_detail
+        // (measure raw_detail_chars without synthetic `[session_time] ` wrapper).
+        if turns.len() == 1 {
+            let trimmed_chars = trimmed.chars().count();
+            if base_detail.contains(trimmed)
+                || (trimmed_chars <= 800
+                    && raw_detail_chars.saturating_mul(10) >= trimmed_chars.saturating_mul(7))
+            {
+                continue;
+            }
         }
         let header = format!("[Turn {} | {}]: ", idx, t.role.trim());
         let overhead = header.chars().count() + 24; // newline + " ... [trimmed] ... "
@@ -2637,7 +2672,14 @@ mod tests {
             ),
         };
         let turns = vec![t1, t2];
-        let grounded = attach_verbatim_turns("Assistant recommended Orlando spots.", &turns, &[1, 2], Some((1, 2)));
+        let grounded = attach_verbatim_turns(
+            "Assistant recommended Orlando spots.",
+            "Assistant recommended Orlando spots.".chars().count(),
+            &turns,
+            &[1, 2],
+            Some((1, 2)),
+            1,
+        );
         assert!(grounded.contains("[Turn 1 | user]:"));
         assert!(
             grounded.contains("[Turn 2 | assistant]:"),
@@ -2653,10 +2695,82 @@ mod tests {
                 content: format!("Unique content for global turn #{i}"),
             })
             .collect();
-        let win2_grounded = attach_verbatim_turns("Win2 fact.", &multi, &[1, 2], Some((5, 6)));
+        let win2_grounded = attach_verbatim_turns(
+            "Win2 fact.",
+            "Win2 fact.".chars().count(),
+            &multi,
+            &[1, 2],
+            Some((5, 6)),
+            2,
+        );
         assert!(win2_grounded.contains("global turn #5"));
         assert!(win2_grounded.contains("global turn #6"));
         assert!(!win2_grounded.contains("global turn #1"));
+
+        // Single-blob daily log split into N>1 atomic memories must NOT stamp the entire blob
+        // onto every split memory (avoids N× Op-Log bloat & cross-topic pollution).
+        let daily_log = vec![SessionTurn {
+            role: "user".into(),
+            content: "Topic A: Market report. Topic B: Badminton court booking. ".repeat(60),
+        }];
+        let split_single = attach_verbatim_turns(
+            "Topic A: Market report summary.",
+            "Topic A: Market report summary.".chars().count(),
+            &daily_log,
+            &[1],
+            Some((1, 1)),
+            5,
+        );
+        assert_eq!(split_single, "Topic A: Market report summary.");
+
+        // Concise single-turn note extracted into 1 memory of similar length skips redundant echo.
+        let concise_note = vec![SessionTurn {
+            role: "user".into(),
+            content: "User filed Chinese invention patent 2026120425789 on 2026-12-15 and paid 950 CNY.".into(),
+        }];
+        let concise_raw = "Filed Chinese invention patent 2026120425789 on 2026-12-15; paid 950 CNY filing fee.";
+        let concise_out = attach_verbatim_turns(
+            concise_raw,
+            concise_raw.chars().count(),
+            &concise_note,
+            &[1],
+            Some((1, 1)),
+            1,
+        );
+        assert!(!concise_out.contains("Source turns:"));
+
+        // Synthetic `[session_time] ` prefix must NOT trick the 70% heuristic into dropping
+        // verbatim grounding on a short lossy extraction!
+        let short_lossy_note = vec![SessionTurn {
+            role: "user".into(),
+            content: "Server rack code ZX-9941 in room B2.".into(),
+        }];
+        let lossy_raw = "Server in room B2.";
+        let anchored_lossy = format!("[2026-12-19 22:00:00] {lossy_raw}");
+        let lossy_out = attach_verbatim_turns(
+            &anchored_lossy,
+            lossy_raw.chars().count(),
+            &short_lossy_note,
+            &[1],
+            Some((1, 1)),
+            1,
+        );
+        assert!(lossy_out.contains("ZX-9941"));
+
+        // Long single-turn note compressed into 1 concise memory still preserves verbatim source.
+        let long_note = vec![SessionTurn {
+            role: "user".into(),
+            content: "Detailed specification item with exact constants and parameters. ".repeat(20),
+        }];
+        let long_out = attach_verbatim_turns(
+            "Stored specification summary.",
+            "Stored specification summary.".chars().count(),
+            &long_note,
+            &[1],
+            Some((1, 1)),
+            1,
+        );
+        assert!(long_out.contains("Source turns:"));
     }
 
     #[test]

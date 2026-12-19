@@ -86,6 +86,8 @@ const KNOWN_TOOLS: &[&str] = &[
     "haro_recall",
     "haro_update",
     "haro_forget",
+    "haro_list",
+    "haro_sync",
     "haro_stats",
     "haro_compact",
 ];
@@ -93,18 +95,20 @@ const KNOWN_TOOLS: &[&str] = &[
 const SERVER_INSTRUCTIONS: &str = "\
 HaroMemory provides persistent long-term memory across conversations. Use it proactively without waiting for the user to ask:
 
-1. PROACTIVE RECALL (`haro_recall`):
-   - Call automatically at the start of a new conversation or task whenever prior context could help.
+1. PROACTIVE RECALL (`haro_recall` / `haro_list`):
+   - Call `haro_recall` automatically at the start of a new conversation or task whenever prior context could help.
    - Call whenever the user references past work, projects, preferences, environment setup, deadlines, decisions, or says things like 'as before', 'my setup', or 'continue'.
    - Keep `query` focused on the key entities, topic, or question.
+   - Use `haro_list` when inspecting recent memories chronologically or auditing stored memories.
 
 2. PROACTIVE REMEMBER (`haro_remember_structured` / `haro_remember`):
    - Save durable, cross-session facts automatically when they emerge: user preferences & habits, technical/architecture decisions, project conventions & paths, recurring environment caveats/workarounds, key milestones/deadlines, and user corrections.
-   - Prefer `haro_remember_structured` (~1ms, zero extra LLM call) when you have already distilled a single clear, non-conflicting fact into `detail`, `summary`, and `keywords`.
+   - Prefer `haro_remember_structured` (~1ms, zero extra LLM call) when you have already distilled a single clear, non-conflicting fact into `detail`, `summary`, and crisp atomic `keywords`.
    - Use `haro_remember` for raw multi-turn transcripts, dense notes with multiple facts, or updates that may conflict with earlier memories (runs automatic extraction & conflict resolution; include `session_time` when known).
 
-3. PROACTIVE MAINTENANCE (`haro_update` / `haro_forget`):
+3. PROACTIVE MAINTENANCE & SYNC (`haro_update` / `haro_forget` / `haro_sync`):
    - When the user revises, corrects, or supersedes a previously recalled memory, immediately call `haro_update` (or `haro_forget` if revoked/obsolete).
+   - Multi-device Op-Log sync (`sync_dir`) pulls remote updates automatically on every read/write; call `haro_sync` when you want an explicit bidirectional sync report.
 
 4. PRIVACY & HYGIENE:
    - NEVER store secrets, API keys, passwords, tokens, private keys, or sensitive personal PII (ID numbers, bank/card details, home addresses).
@@ -260,6 +264,45 @@ fn tool_definitions() -> Value {
                         "memory_id": { "type": "integer", "description": "ID of the memory to delete (obtained from `haro_recall`)." }
                     },
                     "required": ["memory_id"]
+                }
+            },
+            {
+                "name": "haro_list",
+                "description": "Browse active long-term memories in reverse chronological order (newest first) with pagination. Automatically pulls remote Op-Logs when multi-device sync is enabled. Useful for reviewing recent memories, auditing memory hygiene, or finding memory IDs without knowing exact keywords.",
+                "annotations": {
+                    "title": "List Recent Memories",
+                    "readOnlyHint": true,
+                    "destructiveHint": false,
+                    "idempotentHint": true,
+                    "openWorldHint": false
+                },
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "limit": {
+                            "type": "integer",
+                            "description": "Maximum number of memories to return (1..=200, default: 20)."
+                        },
+                        "offset": {
+                            "type": "integer",
+                            "description": "Number of newest memories to skip for pagination (default: 0)."
+                        }
+                    }
+                }
+            },
+            {
+                "name": "haro_sync",
+                "description": "Explicitly run bidirectional multi-device Op-Log synchronization (pulls newly arrived remote inserts/tombstones and exports any unexported local operations). Safe no-op when `sync_dir` is not configured.",
+                "annotations": {
+                    "title": "Sync Multi-Device Op-Log",
+                    "readOnlyHint": false,
+                    "destructiveHint": false,
+                    "idempotentHint": true,
+                    "openWorldHint": false
+                },
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {}
                 }
             },
             {
@@ -438,6 +481,50 @@ async fn handle_tool_call(engine: &HaroEngine, name: &str, args: &Value) -> Valu
                 .map_err(|e| e.to_string()),
             None => Err("missing required integer parameter: memory_id".to_string()),
         },
+        "haro_list" => {
+            let limit = match args.get("limit") {
+                None | Some(Value::Null) => Ok(20usize),
+                Some(v) => match v.as_u64() {
+                    Some(n) if (1..=200).contains(&n) => Ok(n as usize),
+                    _ => Err("invalid `limit`: expected integer in 1..=200".to_string()),
+                },
+            };
+            let offset = match args.get("offset") {
+                None | Some(Value::Null) => Ok(0usize),
+                Some(v) => match v.as_u64() {
+                    Some(n) => usize::try_from(n)
+                        .map_err(|_| "invalid `offset`: integer out of range".to_string()),
+                    None => Err("invalid `offset`: expected non-negative integer".to_string()),
+                },
+            };
+            match (limit, offset) {
+                (Ok(limit), Ok(offset)) => engine
+                    .list_memories(limit, offset)
+                    .map(|memories| {
+                        json!({
+                            "count": memories.len(),
+                            "limit": limit,
+                            "offset": offset,
+                            "memories": memories
+                        })
+                    })
+                    .map_err(|e| e.to_string()),
+                (Err(e), _) | (_, Err(e)) => Err(e),
+            }
+        }
+        "haro_sync" => engine
+            .sync()
+            .map(|report| {
+                json!({
+                    "sync_enabled": engine.is_sync_enabled(),
+                    "exported": report.exported,
+                    "applied_inserts": report.applied_inserts,
+                    "applied_tombstones": report.applied_tombstones,
+                    "skipped_duplicates": report.skipped_duplicates,
+                    "files_scanned": report.files_scanned
+                })
+            })
+            .map_err(|e| e.to_string()),
         "haro_stats" => engine
             .stats()
             .map(|s| serde_json::to_value(s).unwrap_or_default())
@@ -507,11 +594,15 @@ async fn main() -> Result<()> {
         .as_ref()
         .map(|p| p.display().to_string())
         .unwrap_or_else(|| "none".to_string());
-    let sync_label = engine
-        .config()
-        .sync_dir
-        .as_deref()
-        .unwrap_or("disabled");
+    let sync_label = if engine.is_sync_enabled() {
+        engine
+            .config()
+            .sync_dir
+            .as_deref()
+            .unwrap_or("enabled")
+    } else {
+        "disabled"
+    };
     eprintln!(
         "haro-mcp listening on stdio (config={}, db={}, sync={}, endpoint={}, model={})",
         cfg_label,
@@ -726,7 +817,7 @@ mod tests {
     }
 
     #[test]
-    fn mcp_tool_definitions_expose_exact_seven_tools() {
+    fn mcp_tool_definitions_expose_all_known_tools() {
         let defs = tool_definitions();
         let names: Vec<&str> = defs["tools"]
             .as_array()
@@ -826,7 +917,22 @@ mod tests {
             "haro_update must insert a superseding memory record"
         );
 
-        // 4. haro_stats, haro_forget, haro_compact
+        // 4. haro_list, haro_sync, haro_stats, haro_forget, haro_compact
+        let ls = handle_tool_call(&engine, "haro_list", &json!({"limit": 2, "offset": 0})).await;
+        assert_eq!(ls["isError"], false);
+        let ls_json: Value =
+            serde_json::from_str(ls["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(ls_json["count"], 2);
+        assert_eq!(ls_json["limit"], 2);
+        assert_eq!(ls_json["offset"], 0);
+
+        let sy = handle_tool_call(&engine, "haro_sync", &json!({})).await;
+        assert_eq!(sy["isError"], false);
+        let sy_json: Value =
+            serde_json::from_str(sy["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(sy_json["sync_enabled"], false);
+        assert_eq!(sy_json["files_scanned"], 0);
+
         let st = handle_tool_call(&engine, "haro_stats", &json!({})).await;
         assert_eq!(st["isError"], false);
         let st_text = st["content"][0]["text"].as_str().unwrap();
@@ -844,6 +950,13 @@ mod tests {
         assert_eq!(cp["isError"], false);
 
         // 5. Invalid/missing/empty args return isError=true cleanly (never panic!)
+        let err_list_zero = handle_tool_call(&engine, "haro_list", &json!({"limit": 0})).await;
+        assert_eq!(err_list_zero["isError"], true);
+        let err_list_big = handle_tool_call(&engine, "haro_list", &json!({"limit": 201})).await;
+        assert_eq!(err_list_big["isError"], true);
+        let err_list_neg = handle_tool_call(&engine, "haro_list", &json!({"offset": -1})).await;
+        assert_eq!(err_list_neg["isError"], true);
+
         let err_empty = handle_tool_call(&engine, "haro_remember", &json!({})).await;
         assert_eq!(err_empty["isError"], true);
 

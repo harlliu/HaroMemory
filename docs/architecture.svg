@@ -1,0 +1,161 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 560" width="1120" height="560" role="img" aria-label="HaroMemory Vectorless Prefix-KV-Cached Hierarchical Memory Architecture">
+  <defs>
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0b1120"/>
+      <stop offset="100%" stop-color="#111827"/>
+    </linearGradient>
+    <linearGradient id="accentCyan" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#06b6d4"/>
+      <stop offset="100%" stop-color="#3b82f6"/>
+    </linearGradient>
+    <marker id="arrowCyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#38bdf8"/>
+    </marker>
+    <marker id="arrowGreen" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#34d399"/>
+    </marker>
+    <marker id="arrowAmber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#fbbf24"/>
+    </marker>
+  </defs>
+
+  <style>
+    .title { font: 700 22px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #f8fafc; }
+    .subtitle { font: 500 13px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #94a3b8; }
+    .sec-label { font: 700 12px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; letter-spacing: 0.04em; }
+    .box-title { font: 700 13px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+    .box-sub { font: 400 11px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #cbd5e1; }
+    .mono { font: 600 11px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #7dd3fc; }
+    .pill-text { font: 700 11px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #ecfeff; }
+    .kpi-val { font: 700 14px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+    .kpi-lbl { font: 500 11px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #94a3b8; }
+  </style>
+
+  <!-- Canvas -->
+  <rect x="0" y="0" width="1120" height="560" rx="16" fill="url(#bgGrad)"/>
+  <rect x="1" y="1" width="1118" height="558" rx="15" fill="none" stroke="#1e293b" stroke-width="2"/>
+
+  <!-- Header -->
+  <text x="32" y="42" class="title">HaroMemory Architecture</text>
+  <text x="32" y="63" class="subtitle">Vectorless 3-Layer SQLite Storage · Append-Only Prefix KV Cache · Adaptive Granularity Routing</text>
+
+  <!-- Right header badge -->
+  <rect x="855" y="24" width="233" height="32" rx="16" fill="#0f2942" stroke="#38bdf8" stroke-width="1"/>
+  <text x="971" y="44" text-anchor="middle" class="pill-text">Zero Vector DB · Pure Rust + SQLite</text>
+
+  <!-- LEFT PANEL: WRITE PATH -->
+  <rect x="28" y="84" width="430" height="378" rx="12" fill="#0f172a" stroke="#1e3a5f" stroke-width="1.5"/>
+  <text x="46" y="109" class="sec-label" fill="#34d399">WRITE PATH (APPEND-ONLY · ZERO KV INVALIDATION)</text>
+
+  <!-- Write Step 1 -->
+  <rect x="46" y="122" width="394" height="58" rx="8" fill="#162236" stroke="#334155" stroke-width="1"/>
+  <text x="62" y="144" class="box-title" fill="#f1f5f9">1. Turns / Note Ingestion</text>
+  <text x="62" y="164" class="box-sub">remember() atomic extraction or 1ms remember_structured()</text>
+
+  <line x1="243" y1="180" x2="243" y2="200" stroke="#34d399" stroke-width="2" marker-end="url(#arrowGreen)"/>
+
+  <!-- Write Step 2 -->
+  <rect x="46" y="202" width="394" height="58" rx="8" fill="#162236" stroke="#334155" stroke-width="1"/>
+  <text x="62" y="224" class="box-title" fill="#f1f5f9">2. Batch Conflict Resolution (LSM Tombstones)</text>
+  <text x="62" y="244" class="box-sub">Timestamp-safe ADD / UPDATE -&gt; Tombstone / SKIP (0 mutates)</text>
+
+  <line x1="243" y1="260" x2="243" y2="280" stroke="#34d399" stroke-width="2" marker-end="url(#arrowGreen)"/>
+
+  <!-- Single SQLite 3-Layer Box -->
+  <rect x="46" y="282" width="394" height="164" rx="10" fill="#0c1c2c" stroke="#10b981" stroke-width="1.5"/>
+  <text x="62" y="304" class="box-title" fill="#6ee7b7">Single SQLite File (~/.haro/memory.db)</text>
+
+  <rect x="60" y="316" width="366" height="34" rx="6" fill="#132a3e" stroke="#1e40af" stroke-width="1"/>
+  <text x="72" y="337" class="box-sub"><tspan font-weight="700" fill="#93c5fd">Layer 1 · Detail:</tspan> Atomic facts + verbatim turn_indices</text>
+
+  <rect x="60" y="357" width="366" height="34" rx="6" fill="#132a3e" stroke="#0284c7" stroke-width="1"/>
+  <text x="72" y="378" class="box-sub"><tspan font-weight="700" fill="#7dd3fc">Layer 2 · Summary:</tspan> Sealed read-only blocks B1..Bk</text>
+
+  <rect x="60" y="398" width="366" height="34" rx="6" fill="#0f2f2b" stroke="#10b981" stroke-width="1"/>
+  <text x="72" y="419" class="box-sub"><tspan font-weight="700" fill="#6ee7b7">Layer 3 · Keyword Pool:</tspan> Tail-appended global registry</text>
+
+  <!-- RIGHT PANEL: READ PATH -->
+  <rect x="482" y="84" width="610" height="378" rx="12" fill="#0f172a" stroke="#1e3a5f" stroke-width="1.5"/>
+  <text x="500" y="109" class="sec-label" fill="#38bdf8">READ PATH (PREFIX KV CACHE HIT + ADAPTIVE ROUTING)</text>
+
+  <!-- Prefix KV Bar -->
+  <rect x="500" y="122" width="388" height="54" rx="8" fill="#0e2a47" stroke="#38bdf8" stroke-width="1.5"/>
+  <text x="514" y="143" class="box-title" fill="#f1f5f9">Fixed Prefix: Global Keyword Pool</text>
+  <text x="514" y="162" class="mono">KV Cache Hit (up to 95% cached prompt tokens)</text>
+
+  <rect x="898" y="122" width="176" height="54" rx="8" fill="#1e293b" stroke="#64748b" stroke-width="1"/>
+  <text x="912" y="143" class="box-title" fill="#f1f5f9">Dynamic Suffix</text>
+  <text x="912" y="162" class="box-sub">User Query / Task</text>
+
+  <line x1="787" y1="176" x2="787" y2="196" stroke="#38bdf8" stroke-width="2" marker-end="url(#arrowCyan)"/>
+
+  <!-- Inverted Index Lookup -->
+  <rect x="500" y="198" width="574" height="48" rx="8" fill="#162236" stroke="#334155" stroke-width="1"/>
+  <text x="516" y="218" class="box-title" fill="#f1f5f9">Exact SQLite Inverted Index Lookup + Adaptive Granularity Router</text>
+  <text x="516" y="236" class="box-sub">Computes candidate payload S_detail vs latency/cost budget T_th</text>
+
+  <!-- 3 Router Branches (centered at x=591, x=787, x=983) -->
+  <line x1="591" y1="246" x2="591" y2="270" stroke="#34d399" stroke-width="2" marker-end="url(#arrowGreen)"/>
+  <line x1="787" y1="246" x2="787" y2="270" stroke="#38bdf8" stroke-width="2" marker-end="url(#arrowCyan)"/>
+  <line x1="983" y1="246" x2="983" y2="270" stroke="#fbbf24" stroke-width="2" marker-end="url(#arrowAmber)"/>
+
+  <!-- Branch 1 -->
+  <rect x="500" y="272" width="182" height="100" rx="8" fill="#0f2b26" stroke="#10b981" stroke-width="1.2"/>
+  <text x="512" y="294" class="box-title" fill="#6ee7b7">Detail-Direct</text>
+  <text x="512" y="313" class="mono">S_detail &lt;= T_th</text>
+  <text x="512" y="335" class="box-sub">1-pass full detail verify.</text>
+  <text x="512" y="352" class="box-sub">Fastest, zero detail loss.</text>
+
+  <!-- Branch 2 -->
+  <rect x="696" y="272" width="182" height="100" rx="8" fill="#132740" stroke="#38bdf8" stroke-width="1.2"/>
+  <text x="708" y="294" class="box-title" fill="#7dd3fc">Summary-First</text>
+  <text x="708" y="313" class="mono">S_detail &gt; T_th</text>
+  <text x="708" y="335" class="box-sub">Screen Layer 2 summaries;</text>
+  <text x="708" y="352" class="box-sub">load Layer 1 only if needed.</text>
+
+  <!-- Branch 3 -->
+  <rect x="892" y="272" width="182" height="100" rx="8" fill="#2b2110" stroke="#f59e0b" stroke-width="1.2"/>
+  <text x="904" y="294" class="box-title" fill="#fde68a">Sealed Fallback</text>
+  <text x="904" y="313" class="mono">0 hits / rejected</text>
+  <text x="904" y="335" class="box-sub">Scan sealed blocks B1..Bk</text>
+  <text x="904" y="352" class="box-sub">by hit-rate (KV cached!).</text>
+
+  <!-- Converge to Main Agent -->
+  <line x1="591" y1="372" x2="591" y2="390" stroke="#38bdf8" stroke-width="1.8"/>
+  <line x1="787" y1="372" x2="787" y2="390" stroke="#38bdf8" stroke-width="1.8"/>
+  <line x1="983" y1="372" x2="983" y2="390" stroke="#38bdf8" stroke-width="1.8"/>
+  <line x1="591" y1="390" x2="983" y2="390" stroke="#38bdf8" stroke-width="1.8"/>
+  <line x1="787" y1="390" x2="787" y2="408" stroke="#38bdf8" stroke-width="2" marker-end="url(#arrowCyan)"/>
+
+  <rect x="500" y="410" width="574" height="38" rx="8" fill="url(#accentCyan)"/>
+  <text x="787" y="434" text-anchor="middle" class="box-title" fill="#082f49">Budget-Capped Memories -&gt; Claude Code / Cursor / Codex / iOS / Android Agent</text>
+
+  <!-- Cross-panel link: SQLite -> Read Path -->
+  <path d="M 440 415 L 468 415 L 468 149 L 496 149" fill="none" stroke="#34d399" stroke-width="2" stroke-dasharray="5,4" marker-end="url(#arrowGreen)"/>
+
+  <!-- BOTTOM KPI & SYNC STRIP -->
+  <rect x="28" y="478" width="1064" height="60" rx="10" fill="#0f172a" stroke="#1e293b" stroke-width="1.5"/>
+
+  <text x="54" y="503" class="kpi-val" fill="#34d399">91.7% / 86.7%</text>
+  <text x="54" y="523" class="kpi-lbl">LongMemEval-S Recall / QA</text>
+
+  <line x1="232" y1="490" x2="232" y2="526" stroke="#1e293b" stroke-width="1.5"/>
+
+  <text x="254" y="503" class="kpi-val" fill="#38bdf8">81.0% / 65.8%</text>
+  <text x="254" y="523" class="kpi-lbl">LoCoMo (310q) Recall / QA</text>
+
+  <line x1="432" y1="490" x2="432" y2="526" stroke="#1e293b" stroke-width="1.5"/>
+
+  <text x="454" y="503" class="kpi-val" fill="#a78bfa">529 KB</text>
+  <text x="454" y="523" class="kpi-lbl">iOS arm64 UniFFI dylib</text>
+
+  <line x1="600" y1="490" x2="600" y2="526" stroke="#1e293b" stroke-width="1.5"/>
+
+  <text x="622" y="503" class="kpi-val" fill="#fbbf24">~1 ms Write</text>
+  <text x="622" y="523" class="kpi-lbl">Zero-LLM structured store</text>
+
+  <line x1="780" y1="490" x2="780" y2="526" stroke="#1e293b" stroke-width="1.5"/>
+
+  <text x="802" y="503" class="kpi-val" fill="#6ee7b7">Zero-Server Sync</text>
+  <text x="802" y="523" class="kpi-lbl">iCloud / Syncthing Op-Log CRDT</text>
+</svg>
