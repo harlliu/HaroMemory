@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use clap::Parser;
-use haro_mem_core::{HaroEngine, RememberRequest, SessionTurn};
+use haro_mem_core::{HaroEngine, MemoryKind, RememberRequest, SessionTurn};
 use haro_mem_mcp::{resolve_config, ConfigOverrides, OpenAiCompatBackend};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -103,8 +103,8 @@ HaroMemory provides persistent long-term memory across conversations. Use it pro
 
 2. PROACTIVE REMEMBER (`haro_remember_structured` / `haro_remember`):
    - Save durable, cross-session facts automatically when they emerge: user preferences & habits, technical/architecture decisions, project conventions & paths, recurring environment caveats/workarounds, key milestones/deadlines, and user corrections.
-   - Prefer `haro_remember_structured` (~1ms, zero extra LLM call) when you have already distilled a single clear, non-conflicting fact into `detail`, `summary`, and crisp atomic `keywords`.
-   - Use `haro_remember` for raw multi-turn transcripts, dense notes with multiple facts, or updates that may conflict with earlier memories (runs automatic extraction & conflict resolution; include `session_time` when known).
+   - Prefer `haro_remember_structured` (~1ms, zero extra LLM call) when you have already distilled a single clear, non-conflicting fact into `detail`, `summary`, and crisp atomic `keywords`. Set `memory_kind: 'profile'` (with optional `subject`, defaulting to `'user'`) for enduring user preferences, rules, constraints, environment setups, or persona traits; use `memory_kind: 'episodic'` (default) for dated events, milestones, and debugging logs.
+   - Use `haro_remember` for raw multi-turn transcripts, dense notes with multiple facts, or updates that may conflict with earlier memories (runs automatic dual-stream profile + episodic extraction & conflict resolution; include `session_time` when known).
 
 3. PROACTIVE MAINTENANCE & SYNC (`haro_update` / `haro_forget` / `haro_sync`):
    - When the user revises, corrects, or supersedes a previously recalled memory, immediately call `haro_update` (or `haro_forget` if revoked/obsolete).
@@ -201,6 +201,15 @@ fn tool_definitions() -> Value {
                             "type": "array",
                             "items": { "type": "string" },
                             "description": "3-8 crisp, discriminative keywords (project names, tools, concepts, IDs) for semantic recall."
+                        },
+                        "memory_kind": {
+                            "type": "string",
+                            "enum": ["episodic", "profile"],
+                            "description": "Optional memory stream: 'profile' for enduring user/entity preferences, rules, constraints, or environment setups (stored in VRAM-cached profile blocks); 'episodic' (default) for dated events and logs."
+                        },
+                        "subject": {
+                            "type": "string",
+                            "description": "Optional canonical subject entity (e.g. 'user', 'haro-mem', or a person/project name). Defaults to 'user' when memory_kind='profile'."
                         },
                         "source_id": { "type": "string", "description": "Optional session, project, or document source ID." },
                         "event_time": { "type": "string", "description": "Optional ISO or human-readable timestamp of when this fact occurred or was decided." }
@@ -441,9 +450,27 @@ async fn handle_tool_call(engine: &HaroEngine, name: &str, args: &Value) -> Valu
                 .as_str()
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
-            match (detail, summary, keywords) {
-                (Some(d), Some(s), Some(kws)) if !kws.is_empty() => engine
-                    .remember_structured_with_meta(d, s, &kws, source_id, event_time)
+            let memory_kind = match args.get("memory_kind") {
+                None | Some(Value::Null) => Ok(MemoryKind::Episodic),
+                Some(v) => match v.as_str().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+                    Some("episodic") => Ok(MemoryKind::Episodic),
+                    Some("profile") => Ok(MemoryKind::Profile),
+                    _ => Err(
+                        "invalid `memory_kind`: expected \"episodic\" or \"profile\"".to_string(),
+                    ),
+                },
+            };
+            let subject = match args.get("subject") {
+                None | Some(Value::Null) => Ok(None),
+                Some(v) => match v.as_str() {
+                    Some(s) => Ok(Some(s.trim()).filter(|s| !s.is_empty())),
+                    None => Err("invalid `subject`: expected string".to_string()),
+                },
+            };
+            match (detail, summary, keywords, memory_kind, subject) {
+                (_, _, _, Err(e), _) | (_, _, _, _, Err(e)) => Err(e),
+                (Some(d), Some(s), Some(kws), Ok(kind), Ok(subj)) if !kws.is_empty() => engine
+                    .remember_structured_typed(kind, subj, d, s, &kws, source_id, event_time)
                     .map(|r| serde_json::to_value(r).unwrap_or_default())
                     .map_err(|e| e.to_string()),
                 _ => Err(
@@ -1228,5 +1255,130 @@ mod tests {
         assert_eq!(redact_url_for_log("not a url"), "<invalid-url>");
 
         let _ = std::fs::remove_file(&cfg_path);
+    }
+
+    #[tokio::test]
+    async fn v04_config_loopback_detection_and_mcp_profile_structured_tool() {
+        use haro_mem_core::ProfileScanPolicy;
+        use haro_mem_mcp::is_local_loopback;
+
+        // 1. Loopback detection (including RFC 6761 localhost./*.localhost & IPv4-mapped IPv6)
+        assert!(is_local_loopback("http://127.0.0.1:8000/v1"));
+        assert!(is_local_loopback("http://localhost:11434/v1"));
+        assert!(is_local_loopback("http://localhost.:8000/v1"));
+        assert!(is_local_loopback("http://omlx.localhost:8000/v1"));
+        assert!(is_local_loopback("http://[::1]:8000/v1"));
+        assert!(is_local_loopback("http://[::ffff:127.0.0.1]:8000/v1"));
+        assert!(is_local_loopback("http://0.0.0.0:8000/v1"));
+        assert!(!is_local_loopback("https://api.deepseek.com/v1"));
+        assert!(!is_local_loopback("https://api.openai.com/v1"));
+
+        // 2. HaroFileConfig parses all 4 v0.4 fields, validates profile_block_token_limit, and auto-sets parallel_profile_scan
+        let cfg_path = std::env::temp_dir().join(format!(
+            "haro_v04_cfg_test_{}.json",
+            std::process::id()
+        ));
+        let empty_overrides = ConfigOverrides::default();
+        let no_env = |_: &str| None;
+
+        std::fs::write(
+            &cfg_path,
+            r#"{
+                "base_url": "https://api.deepseek.com/v1",
+                "profile_block_token_limit": 2048,
+                "profile_scan_policy": "always_parallel",
+                "max_profile_blocks_per_recall": 2
+            }"#,
+        )
+        .unwrap();
+        let resolved_remote =
+            resolve_config_with(&empty_overrides, &cfg_path, no_env).unwrap();
+        assert_eq!(resolved_remote.core_cfg.profile_block_token_limit, 2048);
+        assert_eq!(
+            resolved_remote.core_cfg.profile_scan_policy,
+            ProfileScanPolicy::AlwaysParallel
+        );
+        assert_eq!(resolved_remote.core_cfg.max_profile_blocks_per_recall, 2);
+        assert!(
+            resolved_remote.core_cfg.parallel_profile_scan,
+            "remote API endpoint should auto-enable parallel_profile_scan"
+        );
+
+        std::fs::write(&cfg_path, r#"{"base_url": "http://127.0.0.1:8000/v1"}"#).unwrap();
+        let resolved_local =
+            resolve_config_with(&empty_overrides, &cfg_path, no_env).unwrap();
+        assert!(
+            !resolved_local.core_cfg.parallel_profile_scan,
+            "local loopback server should default parallel_profile_scan=false"
+        );
+
+        std::fs::write(&cfg_path, r#"{"profile_block_token_limit": 100}"#).unwrap();
+        let err_small = format!(
+            "{:#}",
+            resolve_config_with(&empty_overrides, &cfg_path, no_env).unwrap_err()
+        );
+        assert!(err_small.contains("must be >= 256 tokens"));
+        let _ = std::fs::remove_file(&cfg_path);
+
+        // 3. MCP `haro_remember_structured` supports `memory_kind: "profile"` + `subject` and rejects invalid values
+        let mock = Arc::new(DummyMcpBackend);
+        let engine = HaroEngine::in_memory(
+            haro_mem_core::HaroConfig::default(),
+            mock.clone(),
+            mock,
+        )
+        .unwrap();
+        let ok_res = handle_tool_call(
+            &engine,
+            "haro_remember_structured",
+            &json!({
+                "detail": "User prefers concise Chinese responses.",
+                "summary": "Prefers concise Chinese replies.",
+                "keywords": ["Chinese", "concise"],
+                "memory_kind": "profile",
+                "subject": "me"
+            }),
+        )
+        .await;
+        assert_eq!(ok_res["isError"], false);
+        let txt = ok_res["content"][0]["text"].as_str().unwrap();
+        let parsed: Value = serde_json::from_str(txt).unwrap();
+        assert_eq!(parsed["memory"]["memory_kind"], "profile");
+        assert_eq!(parsed["memory"]["subject"], "user");
+
+        let bad_kind = handle_tool_call(
+            &engine,
+            "haro_remember_structured",
+            &json!({
+                "detail": "Detail",
+                "summary": "Summary",
+                "keywords": ["k"],
+                "memory_kind": "bogus"
+            }),
+        )
+        .await;
+        assert_eq!(bad_kind["isError"], true);
+        assert!(bad_kind["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("invalid `memory_kind`"));
+
+        let bad_subj = handle_tool_call(
+            &engine,
+            "haro_remember_structured",
+            &json!({
+                "detail": "Detail",
+                "summary": "Summary",
+                "keywords": ["k"],
+                "memory_kind": "profile",
+                "subject": 123
+            }),
+        )
+        .await;
+        assert_eq!(bad_subj["isError"], true);
+        assert!(bad_subj["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("invalid `subject`"));
     }
 }

@@ -94,7 +94,7 @@ docker run -i --rm \
 }
 ```
 
-> **9 个 MCP 工具**：`haro_remember`、`haro_remember_structured`（约 1 ms 零 LLM 直写）、`haro_recall`、`haro_update`、`haro_forget`、`haro_list`、`haro_sync`、`haro_stats`、`haro_compact`。
+> **9 个 MCP 工具**：`haro_remember`（单次 LLM 双流提取情景记忆 + 持久画像）、`haro_remember_structured`（约 1 ms 零 LLM 直写，支持 `memory_kind: "episodic" | "profile"` 与 `subject`）、`haro_recall`、`haro_update`、`haro_forget`、`haro_list`、`haro_sync`、`haro_stats`、`haro_compact`。
 > 可在 [Glama MCP 页面](https://glama.ai/mcp/servers/harlliu/HaroMemory) 在线测试工具，或在 [官方 MCP Registry](https://registry.modelcontextprotocol.io/v0.1/servers?search=haromemory) 检索 `io.github.harlliu/haromemory`。
 
 <details>
@@ -109,7 +109,7 @@ docker run -i --rm \
 }
 ```
 
-`config.json` 可选高级字段：`max_output_tokens`（默认 `16384`）、`expand_session_siblings`（默认 `true`）、`comparison_context_window`、`latency_token_budget`、`main_model_injection_budget`、`summary_block_token_limit`。
+`config.json` 可选高级字段：`profile_scan_policy`（`"auto"`[默认] | `"always_parallel"` | `"off"`）、`parallel_profile_scan`（远端 API 默认开启，本机回环服务默认关闭）、`profile_block_token_limit`（默认 `4096`）、`max_profile_blocks_per_recall`（默认 `3`）、`max_output_tokens`（默认 `16384`）、`expand_session_siblings`（默认 `true`）、`comparison_context_window`、`latency_token_budget`、`main_model_injection_budget`、`summary_block_token_limit`。
 
 </details>
 
@@ -117,33 +117,33 @@ docker run -i --rm \
 
 ## 权威基准测试：LongMemEval-S (ICLR 2025) 与 LoCoMo (ACL 2024)
 
-使用内置评测器 `haro_eval`（`crates/haro-mem-bench/src/bin/haro_eval.rs`），与 **100% 未截断** 的 **BM25 (Top-5)** 和 **多切片稠密向量 RAG（`BAAI/bge-small-en-v1.5`, Top-5）** 在同一模型（`deepseek-flash`）、不限长度作答上下文与官方裁判标准下公平对比：
+使用内置评测器 `haro_eval`（`crates/haro-mem-bench/src/bin/haro_eval.rs`），与 **100% 未截断** 的 **BM25 (Top-5)** 和 **多切片稠密向量 RAG（`BAAI/bge-small-en-v1.5`, Top-5）** 在**单一无题型分支公平作答提示词**、同一模型（`deepseek-flash`）、不限长度作答上下文与官方裁判标准下公平对比：
 
-### 1. 官方 LongMemEval-S（ICLR 2025 — 覆盖全部 6 大官方题型共 60 道分层题）
+### 1. 官方 LongMemEval-S（ICLR 2025 — 覆盖全部 6 大官方题型 60 题 + 10 题 Abstention 防幻觉）
 
-| 系统 | 证据召回率 | **端到端总 QA (60题)** | `knowledge-update` | `single-session-assistant` | `temporal-reasoning` | `single-session-user` | `single-session-preference` | `multi-session` |
+| 系统 | 证据召回率 | **端到端总 QA (60题)** | 平均注入上下文 | `single-session-preference` | `single-session-user` | `temporal-reasoning` | `knowledge-update` | `single-session-assistant` | `multi-session` | `abstention` (10题) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| BM25 RAG (Top-5，未截断) | 50/60 (83.3%) | 46/60 (76.7%) | 15,529 tok | 5/10 (50%) | **10/10** | 9/10 | 8/10 | **10/10** | 4/10 | **10/10** |
+| 稠密向量 RAG (`bge-small-en-v1.5`, Top-5) | 50/60 (83.3%) | 47/60 (78.3%) | 15,983 tok | 5/10 (50%) | 9/10 | 7/10 | **10/10** | **10/10** | **6/10** | **10/10** |
+| **HaroMemory v0.4 (`haro-mem`)** | **55/60 (91.7%)** | **53/60 (88.3%)** | **5,281 tok (省 3×)** | **9/10 (90%)** | **10/10 (100%)** | **10/10 (100%)** | 9/10 | 9/10 | **6/10** | **10/10 (100%)** |
+
+- **`single-session-preference` 飙升至 9/10 (90%)**（同口径下领先 BM25 与向量 RAG **+40 个百分点**），总体端到端 QA 达 **88.3%（领先向量 RAG +10.0 个百分点）**，上下文体积仅向量 RAG 的 **1/3**，且 **`abstention` 10/10 (100%) 零幻觉**。
+
+### 2. 官方 LoCoMo（ACL 2024 — 全部 10 段对话 / 310 题，含官方 `blip_caption`）
+
+| 系统 | 证据召回率 (全命中) | **端到端总 QA (310题)** | 平均注入上下文 | Multi-hop (Cat 1) | Temporal (Cat 2) | Open-domain (Cat 3) | Single-hop (Cat 4) | Prefix KV Cache 命中 |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| BM25 RAG (Top-5，未截断全会话) | 50/60 (83.3%) | 47/60 (78.3%) | 9/10 | **10/10** | 9/10 | **9/10** | 8/10 | 2/10 |
-| 稠密向量 RAG (`bge-small-en-v1.5`, Top-5) | 50/60 (83.3%) | 49/60 (81.7%) | **10/10** | **10/10** | 7/10 | 8/10 | **9/10** | 5/10 |
-| **HaroMemory v0.3 (`haro-mem`)** | **55/60 (91.7%)** | **52/60 (86.7%)** | **10/10 (100%)** | **10/10 (100%)** | **10/10 (100%)** | **9/10 (90%)** | 7/10 | **6/10 (60%)** |
+| BM25 RAG (Top-5，未截断) | 191/310 (61.6%) | 193/310 (62.3%) | 4,513 tok | 33/80 (41.3%) | 55/80 (68.8%) | 31/70 (44.3%) | **74/80 (92.5%)** | N/A |
+| 稠密向量 RAG (`bge-small-en-v1.5`, Top-5) | 169/310 (54.5%) | 181/310 (58.4%) | 4,611 tok | 40/80 (50.0%) | 48/80 (60.0%) | 28/70 (40.0%) | 65/80 (81.3%) | N/A |
+| **HaroMemory v0.4 (`haro-mem`)** | **262/310 (84.5%)** | **236/310 (76.1%)** | **2,556 tok (-45%)** | **61/80 (76.3%)** | **67/80 (83.8%)** | **37/70 (52.9%)** *(召回 77.1%)* | 71/80 (88.8%) | **36.3% 云端** *(157 万命中，峰值 94%)* |
 
-- 仅靠轻量 Flash 模型且**零向量库**，证据召回率领先两路基线 **+8.4 个百分点**，端到端 QA 领先向量 RAG **+5.0 个百分点**、领先 BM25 **+8.4 个百分点**。
-- 在 `knowledge-update`、`single-session-assistant` 与 `temporal-reasoning`（领先向量 RAG **+30 个百分点**）三类题型同时满分，最难的 `multi-session` 达到 BM25 的 **3 倍**。
-
-### 2. 官方 LoCoMo（ACL 2024 — 全部 10 段对话 / 310 道分层题）
-
-| 系统 | 证据召回率 (全命中) | **端到端总 QA (310题)** | Multi-hop (Cat 1) | Temporal (Cat 2) | Open-domain (Cat 3) | Single-hop (Cat 4) | Prefix KV Cache 命中 |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| BM25 RAG (Top-5，未截断全会话) | 188/310 (60.6%) | 167/310 (53.9%) | 25/80 (31.2%) | 55/80 (68.8%) | 21/70 (30.0%) | **66/80 (82.5%)** | N/A |
-| 稠密向量 RAG (`bge-small-en-v1.5`, Top-5) | 164/310 (52.9%) | 167/310 (53.9%) | 32/80 (40.0%) | 45/80 (56.2%) | **28/70 (40.0%)** | 62/80 (77.5%) | N/A |
-| **HaroMemory v0.3 (`haro-mem`)** | **251/310 (81.0%)** | **204/310 (65.8%)** | **54/80 (67.5%)** | **63/80 (78.8%)** | 25/70 (35.7%) | 62/80 (77.5%) | **26.6% 云端** *(132 万命中，峰值 95%)* |
-
-- 证据召回率领先向量 RAG **+28.1 个百分点**（领先 BM25 **+20.4 个百分点**），端到端 QA 同时领先两路基线 **+11.9 个百分点**；Multi-hop 多跳达 **67.5%（BM25 的 2.16 倍）**、Temporal 达 **78.8%**，累计命中 **1,317,885 / 4,954,272** Cached Prompt Token（单题最高 **95%**）。
+- **证据召回率领先向量 RAG +30.0 个百分点**（`84.5%` vs `54.5%`），端到端 QA 达 **76.1%（领先向量 RAG +17.7 个百分点**，全面超越 Mem0/Mem0g 原论文 `66.9% / 68.4%`，且**零向量库、上下文减少 45%**）。
+- **Cat 3 Open-domain** 证据召回率高达 **77.1%（54/70）**（大幅领先向量 RAG 的 `47.1%`）；当保持 Haro 记忆引擎跑在 `deepseek-flash`、前台接入强推理主 Agent 做 310 题盲测作答时，HaroMemory v0.4 综合准确率进一步跃升至 **81.9%**（Multi-hop **81.3%**、Temporal **83.8%**、Open-domain **74.3%**、Single-hop **87.5%**，大幅领先同口径 Dense RAG `61.0%` 与 BM25 `69.7%`）。
 
 <details>
 <summary><strong>评测详细配置与完整复现命令</strong></summary>
 
-- **公平性口径**：LongMemEval-S 覆盖 6 类 × 10 题 = 60 道分层题（每题约 48 个长会话、约 50 KB 原文）；LoCoMo 覆盖全部 10 段官方对话共 310 道分层题。**BM25** 与 **稠密向量 RAG（`BAAI/bge-small-en-v1.5`，不限数量重叠多切片索引）** 均拿到 **100% 未截断完整原始会话** 与不限长度作答上下文（`--answer-ctx-chars 0`）。HaroMemory 启用回忆感知原子写入 `remember()` + `turn_indices` 原文无损溯源 + 时间戳安全 LSM 冲突消解 + 1 跳多跳补召回 + 零 LLM 同会话邻近记忆扩展（记忆引擎关闭思考保速）。三路系统共享同一 `deepseek-flash`（`--judge-thinking`）与官方分题型裁判标准。即便在 LongMemEval-S 每题独立空库单次查询下，二跳多跳召回仍命中 **163,456 / 703,017 Cached Prompt Token（23.3%）**。
+- **公平性口径**：LongMemEval-S 覆盖 6 类 × 10 题 = 60 道分层题（每题约 48 个长会话、约 50 KB 原文）+ 10 题 `*_abs` 拒答专项；LoCoMo 覆盖全部 10 段官方对话共 310 题（三路系统统一拼入官方多模态 `blip_caption` 图片描述）。**BM25** 与 **稠密向量 RAG（`BAAI/bge-small-en-v1.5`，不限数量重叠多切片索引）** 均拿到 **100% 未截断完整原始会话** 与不限长度作答上下文（`--answer-ctx-chars 0`）。三路系统共享同一无题型分支公平作答提示词、同一 `deepseek-flash`（非思考模式）及官方分题型裁判标准。HaroMemory v0.4 启用单次 LLM 双流（`Episodic` + `Profile`）写入、VRAM 常驻尾追加 `BlockKind::Profile` 前缀扫描（`ProfileScanPolicy::Auto`，事实查询零额外 RPM 开销）、零 LLM SQL 主体画像 Join、非主体跨流冲突消解、二跳 Hub 交集三层降级与 Turn-1 邻近同会话记忆扩展。
 
 ```bash
 # 下载官方数据集（Hugging Face / 官方上游）
@@ -159,14 +159,14 @@ uv run --with sentence-transformers --with fastapi --with uvicorn \
 
 # 运行 LongMemEval-S 评测（6 类 × 10 题 = 60 题）
 HARO_API_KEY="your-api-key" cargo run --release -p haro-mem-bench --bin haro_eval -- \
-  --base-url https://api.example.com/v1 --model deepseek-flash --judge-thinking \
-  --embed-url http://127.0.0.1:8098/v1 --embed-model BAAI/bge-small-en-v1.5 --concurrency 16 \
+  --base-url https://api.example.com/v1 --model deepseek-flash \
+  --embed-url http://127.0.0.1:8098/v1 --embed-model BAAI/bge-small-en-v1.5 --concurrency 8 \
   longmemeval --file data/longmemeval/longmemeval_s_cleaned.json --per-category 10
 
 # 运行 LoCoMo 评测（全 10 段对话 = 310 题）
 HARO_API_KEY="your-api-key" cargo run --release -p haro-mem-bench --bin haro_eval -- \
-  --base-url https://api.example.com/v1 --model deepseek-flash --judge-thinking \
-  --embed-url http://127.0.0.1:8098/v1 --embed-model BAAI/bge-small-en-v1.5 --concurrency 16 \
+  --base-url https://api.example.com/v1 --model deepseek-flash \
+  --embed-url http://127.0.0.1:8098/v1 --embed-model BAAI/bge-small-en-v1.5 --concurrency 8 \
   locomo --file data/locomo/locomo10.json --convs 10 --per-category 8
 ```
 
@@ -214,11 +214,12 @@ haro remember \
 echo '[{"role":"user","content":"我毕业于工商管理专业，最近领养了一只叫 Milo 的金毛。"}]' | \
   haro remember --session-time "2026-12-17 16:00" --source-id "session_42" --max-memories 8
 
-# 2c. 零 LLM 延迟直写结构化三层记忆（约 1 ms）
+# 2c. 零 LLM 延迟直写结构化三层记忆（约 1 ms，支持 --kind episodic|profile 与 --subject）
 haro remember-structured \
-  --detail "PgBouncer transaction pooling fixed Postgres pool exhaustion." \
-  --summary "Fixed Postgres pool exhaustion with PgBouncer." \
-  --keywords "PostgreSQL,PgBouncer,pooling"
+  --kind profile --subject user \
+  --detail "User prefers concise safe Rust with zero unsafe and SQLite WAL mode." \
+  --summary "Prefers safe concise Rust and SQLite WAL." \
+  --keywords "Rust,SQLite,WAL,preferences"
 
 # 3. 召回相关记忆并查看 KV Cache 命中率
 haro recall "高峰期数据库连接池耗尽是怎么解决的？"

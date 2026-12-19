@@ -5,7 +5,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use haro_mem_core::storage::expand_user_path;
-use haro_mem_core::{HaroEngine, RememberRequest, SessionTurn};
+use haro_mem_core::{HaroEngine, MemoryKind, RememberRequest, SessionTurn};
 use haro_mem_mcp::{resolve_config, ConfigOverrides, OpenAiCompatBackend};
 
 #[derive(Parser)]
@@ -92,6 +92,12 @@ enum Commands {
         /// Comma-separated keywords (e.g. "PostgreSQL,PgBouncer,pooling")
         #[arg(long, required = true, value_delimiter = ',')]
         keywords: Vec<String>,
+        /// Memory kind: "episodic" (default) or "profile" (enduring preference/rule/trait)
+        #[arg(long, default_value = "episodic")]
+        kind: String,
+        /// Optional canonical subject entity (e.g. "user", "haro-mem"); defaults to "user" when --kind profile
+        #[arg(long)]
+        subject: Option<String>,
         #[arg(long)]
         source_id: Option<String>,
         #[arg(long)]
@@ -233,6 +239,8 @@ async fn main() -> Result<()> {
             detail,
             summary,
             keywords,
+            kind,
+            subject,
             source_id,
             event_time,
         } => {
@@ -242,6 +250,15 @@ async fn main() -> Result<()> {
             if summary.trim().is_empty() {
                 anyhow::bail!("`--summary` must not be empty");
             }
+            let memory_kind = match kind.trim().to_ascii_lowercase().as_str() {
+                "episodic" => MemoryKind::Episodic,
+                "profile" => MemoryKind::Profile,
+                other => {
+                    anyhow::bail!(
+                        "invalid `--kind` ({other:?}): expected `episodic` or `profile`"
+                    );
+                }
+            };
             let clean_keywords: Vec<String> = keywords
                 .into_iter()
                 .map(|k| k.trim().to_string())
@@ -250,12 +267,15 @@ async fn main() -> Result<()> {
             if clean_keywords.is_empty() {
                 anyhow::bail!("`--keywords` must contain at least one non-empty keyword");
             }
+            let clean_subject = subject.as_deref().map(str::trim).filter(|s| !s.is_empty());
             let clean_source_id = source_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
             let clean_event_time = event_time
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
-            let res = engine.remember_structured_with_meta(
+            let res = engine.remember_structured_typed(
+                memory_kind,
+                clean_subject,
                 detail.trim(),
                 summary.trim(),
                 &clean_keywords,
@@ -263,9 +283,14 @@ async fn main() -> Result<()> {
                 clean_event_time,
             )?;
             println!(
-                "Stored structured memory #{} in {} ms",
-                res.memory.id, res.latency_ms
+                "Stored structured {} memory #{} in {} ms",
+                res.memory.memory_kind.as_str(),
+                res.memory.id,
+                res.latency_ms
             );
+            if let Some(ref subj) = res.memory.subject {
+                println!("  Subject : {subj}");
+            }
             println!("  Summary : {}", res.memory.summary_content);
             println!("  Keywords: {:?}", res.memory.keywords);
             println!(

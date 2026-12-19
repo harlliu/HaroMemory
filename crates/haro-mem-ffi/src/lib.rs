@@ -3,7 +3,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use haro_mem_core::{
     CompletionRequest, CompletionResponse, HaroConfig, HaroEngine, HaroError, LlmBackend,
-    RememberRequest, SessionTurn, TokenUsage, TraversalMode,
+    MemoryKind, RememberRequest, SessionTurn, TokenUsage, TraversalMode,
 };
 
 uniffi::setup_scaffolding!();
@@ -264,6 +264,7 @@ impl HaroMemory {
             summary_block_token_limit: (cfg.summary_block_token_limit as usize).max(64),
             enable_conflict_resolution: cfg.enable_conflict_resolution,
             enable_multihop_recall: cfg.enable_multihop_recall,
+            parallel_profile_scan: false,
             sync_dir: cfg.sync_dir,
             device_id: cfg.device_id,
             fallback_mode: if cfg.full_recall_mode {
@@ -315,6 +316,27 @@ impl HaroMemory {
         event_time: Option<String>,
     ) -> Result<i64, FfiHaroError> {
         let resp = self.engine.remember_structured_with_meta(
+            &detail,
+            &summary,
+            &keywords,
+            source_id.as_deref(),
+            event_time.as_deref(),
+        )?;
+        Ok(resp.memory.id)
+    }
+
+    pub fn remember_profile_structured(
+        &self,
+        subject: Option<String>,
+        detail: String,
+        summary: String,
+        keywords: Vec<String>,
+        source_id: Option<String>,
+        event_time: Option<String>,
+    ) -> Result<i64, FfiHaroError> {
+        let resp = self.engine.remember_structured_typed(
+            MemoryKind::Profile,
+            subject.as_deref(),
             &detail,
             &summary,
             &keywords,
@@ -394,7 +416,10 @@ impl HaroMemory {
 
     pub fn compact(&self) -> Result<u32, FfiHaroError> {
         let r = self.engine.compact()?;
-        Ok(u32::try_from(r.removed_dead_keywords + r.compacted_summary_blocks).unwrap_or(u32::MAX))
+        Ok(u32::try_from(
+            r.removed_dead_keywords + r.compacted_summary_blocks + r.compacted_profile_blocks,
+        )
+        .unwrap_or(u32::MAX))
     }
 
     pub fn sync(&self) -> Result<FfiSyncReport, FfiHaroError> {
@@ -538,7 +563,7 @@ mod tests {
         assert!(err.to_string().contains("thermal throttle"));
         fail_flag.store(false, Ordering::SeqCst);
 
-        // 4. Structured write + forget idempotency + compaction
+        // 4. Structured write + profile structured write + forget idempotency + compaction
         let id2 = mem
             .remember_structured(
                 "Offline detail".into(),
@@ -549,10 +574,22 @@ mod tests {
             )
             .unwrap();
         assert_eq!(id2, 2);
+        let id3 = mem
+            .remember_profile_structured(
+                Some("me".into()),
+                "User prefers local MLX models.".into(),
+                "Prefers local MLX.".into(),
+                vec!["MLX".into()],
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(id3, 3);
         assert!(mem.forget(id2).unwrap());
         assert!(!mem.forget(id2).unwrap(), "double forget must return false");
+        assert!(mem.forget(id3).unwrap());
         let cleaned = mem.compact().unwrap();
-        assert!(cleaned >= 1);
+        assert!(cleaned >= 2);
 
         let sync_rep = mem.sync().unwrap();
         assert_eq!(sync_rep.applied_inserts, 0);

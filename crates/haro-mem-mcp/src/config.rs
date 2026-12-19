@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use haro_mem_core::storage::{expand_tilde_with_home, expand_user_path, user_home_dir};
-use haro_mem_core::{HaroConfig, TraversalMode};
+use haro_mem_core::{HaroConfig, ProfileScanPolicy, TraversalMode};
 use serde::Deserialize;
 
 fn redacted_opt(opt: &Option<String>) -> Option<&'static str> {
@@ -28,6 +28,10 @@ pub struct HaroFileConfig {
     pub latency_token_budget: Option<usize>,
     pub main_model_injection_budget: Option<usize>,
     pub summary_block_token_limit: Option<usize>,
+    pub profile_block_token_limit: Option<usize>,
+    pub profile_scan_policy: Option<ProfileScanPolicy>,
+    pub parallel_profile_scan: Option<bool>,
+    pub max_profile_blocks_per_recall: Option<usize>,
     pub max_output_tokens: Option<usize>,
     pub enable_conflict_resolution: Option<bool>,
     pub enable_multihop_recall: Option<bool>,
@@ -51,6 +55,10 @@ impl fmt::Debug for HaroFileConfig {
             .field("latency_token_budget", &self.latency_token_budget)
             .field("main_model_injection_budget", &self.main_model_injection_budget)
             .field("summary_block_token_limit", &self.summary_block_token_limit)
+            .field("profile_block_token_limit", &self.profile_block_token_limit)
+            .field("profile_scan_policy", &self.profile_scan_policy)
+            .field("parallel_profile_scan", &self.parallel_profile_scan)
+            .field("max_profile_blocks_per_recall", &self.max_profile_blocks_per_recall)
             .field("max_output_tokens", &self.max_output_tokens)
             .field("enable_conflict_resolution", &self.enable_conflict_resolution)
             .field("enable_multihop_recall", &self.enable_multihop_recall)
@@ -169,6 +177,40 @@ pub fn default_config_path() -> PathBuf {
 pub fn default_db_path() -> PathBuf {
     let home = user_home_dir();
     expand_tilde_with_home("~/.haro/memory.db", home.as_deref())
+}
+
+/// Detect whether an OpenAI-compatible `base_url` points to a local loopback server
+/// (e.g., `127.0.0.1`, `localhost`, `::1`, `0.0.0.0`), where single-GPU inference servers
+/// like `oMLX` / `llama-server` typically run with concurrency=1 and benefit from sequential
+/// profile scanning rather than parallel HTTP fan-out.
+pub fn is_local_loopback(base_url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(base_url) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let lower = host.trim_end_matches('.').to_ascii_lowercase();
+    if lower == "localhost"
+        || lower == "localhost.localdomain"
+        || (lower.len() > ".localhost".len() && lower.ends_with(".localhost"))
+    {
+        return true;
+    }
+    let clean = host.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = clean.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(v4) => v4.is_loopback() || v4.is_unspecified(),
+            std::net::IpAddr::V6(v6) => {
+                v6.is_loopback()
+                    || v6.is_unspecified()
+                    || v6
+                        .to_ipv4_mapped()
+                        .is_some_and(|v4| v4.is_loopback() || v4.is_unspecified())
+            }
+        };
+    }
+    false
 }
 
 fn parse_env_bool(raw: &str) -> Option<bool> {
@@ -338,6 +380,7 @@ where
         ("latency_token_budget", file_cfg.latency_token_budget),
         ("main_model_injection_budget", file_cfg.main_model_injection_budget),
         ("summary_block_token_limit", file_cfg.summary_block_token_limit),
+        ("profile_block_token_limit", file_cfg.profile_block_token_limit),
     ] {
         if let Some(n) = val {
             if n < 256 {
@@ -374,6 +417,18 @@ where
     }
     if let Some(l) = file_cfg.summary_block_token_limit {
         core_cfg.summary_block_token_limit = l;
+    }
+    if let Some(l) = file_cfg.profile_block_token_limit {
+        core_cfg.profile_block_token_limit = l;
+    }
+    if let Some(p) = file_cfg.profile_scan_policy {
+        core_cfg.profile_scan_policy = p;
+    }
+    core_cfg.parallel_profile_scan = file_cfg
+        .parallel_profile_scan
+        .unwrap_or_else(|| !is_local_loopback(&base_url));
+    if let Some(n) = file_cfg.max_profile_blocks_per_recall {
+        core_cfg.max_profile_blocks_per_recall = n;
     }
     if let Some(m) = file_cfg.max_output_tokens {
         core_cfg.max_output_tokens = m;

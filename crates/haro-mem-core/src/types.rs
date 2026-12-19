@@ -37,10 +37,132 @@ impl MemoryStatus {
     }
 }
 
+/// Semantic memory class separating enduring user/entity profile traits from episodic events.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryKind {
+    #[default]
+    Episodic,
+    Profile,
+}
+
+impl MemoryKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Episodic => "episodic",
+            Self::Profile => "profile",
+        }
+    }
+
+    #[allow(clippy::should_implement_trait)]
+    pub fn from_str(s: &str) -> Self {
+        if s.trim().eq_ignore_ascii_case("profile") {
+            Self::Profile
+        } else {
+            Self::Episodic
+        }
+    }
+}
+
+/// Deterministically normalize a profile subject name (folding first-person aliases to `"user"`
+/// while preserving proper nouns cleanly).
+pub fn canonicalize_subject(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "user".to_string();
+    }
+    let lower = trimmed.to_lowercase();
+    match lower.as_str() {
+        "i" | "me" | "my" | "myself" | "user" | "the user" | "speaker" | "我" | "本人" | "用户" => {
+            "user".to_string()
+        }
+        _ => trimmed.to_string(),
+    }
+}
+
+/// Centralized subject invariant enforced at the storage boundary:
+/// - `MemoryKind::Profile`: `None` or blank always normalizes to `Some("user")`.
+/// - `MemoryKind::Episodic`: preserves `None`, or canonicalizes non-empty subjects.
+pub fn normalize_subject(kind: MemoryKind, raw: Option<&str>) -> Option<String> {
+    match kind {
+        MemoryKind::Profile => Some(canonicalize_subject(raw.unwrap_or(""))),
+        MemoryKind::Episodic => raw
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(canonicalize_subject),
+    }
+}
+
+/// Per-kind append-only prefix block token limits threaded across writes, compaction, and sync.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlockTokenLimits {
+    pub keyword: usize,
+    pub summary: usize,
+    pub profile: usize,
+}
+
+/// High-level semantic query intent inferred during Step-1 keyword routing (zero extra LLM calls).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QueryIntent {
+    #[default]
+    Factual,
+    Personalization,
+    Inferential,
+    Aggregation,
+}
+
+impl QueryIntent {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Factual => "factual",
+            Self::Personalization => "personalization",
+            Self::Inferential => "inferential",
+            Self::Aggregation => "aggregation",
+        }
+    }
+
+    #[allow(clippy::should_implement_trait)]
+    pub fn from_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "personalization" | "preference" | "advice" | "recommendation" => Self::Personalization,
+            "inferential" | "inference" | "hypothetical" | "open_domain" | "open-domain"
+            | "persona" => Self::Inferential,
+            "aggregation" | "aggregate" | "counting" | "listing" | "multi_hop" | "multi-hop" => {
+                Self::Aggregation
+            }
+            _ => Self::Factual,
+        }
+    }
+
+    /// Deterministic multi-block merge precedence: Inferential > Personalization > Aggregation > Factual.
+    pub fn precedence(&self) -> u8 {
+        match self {
+            Self::Factual => 0,
+            Self::Aggregation => 1,
+            Self::Personalization => 2,
+            Self::Inferential => 3,
+        }
+    }
+}
+
+/// Typed candidate memory staged for atomic insertion or replacement.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PreparedMemory {
+    #[serde(default)]
+    pub memory_kind: MemoryKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
+    pub detail: String,
+    pub summary: String,
+    pub keywords: Vec<String>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BlockKind {
     Keyword,
     Summary,
+    Profile,
 }
 
 impl BlockKind {
@@ -48,6 +170,7 @@ impl BlockKind {
         match self {
             Self::Keyword => "keyword",
             Self::Summary => "summary",
+            Self::Profile => "profile",
         }
     }
 }
@@ -177,6 +300,10 @@ pub struct MemoryRecord {
     #[serde(default)]
     pub uuid: String,
     pub namespace: String,
+    #[serde(default)]
+    pub memory_kind: MemoryKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
     pub detail_content: String,
     pub detail_tokens: usize,
     pub summary_content: String,
@@ -225,6 +352,10 @@ pub enum ReturnedGranularity {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RecalledMemory {
     pub memory_id: i64,
+    #[serde(default)]
+    pub memory_kind: MemoryKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
     pub granularity: ReturnedGranularity,
     pub content: String,
     pub summary: String,
@@ -248,6 +379,8 @@ pub enum RecallRoute {
     LargeSummaryBatched,
     /// Fallback triggered (no selected keywords, 0 DB hits, or false-positive rejection).
     SummaryFallbackScan,
+    /// Served directly by the VRAM-cached append-only Profile prefix channel (no episodic fallback needed).
+    ProfileDirect,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -298,6 +431,81 @@ pub struct RecallResponse {
     pub trace: RecallTrace,
 }
 
+impl RecallResponse {
+    /// Format recalled memories cleanly for injection into a downstream LLM prompt:
+    /// renders compact `[User & Entity Profiles]` first followed by `[Relevant Memories]`
+    /// with session/date metadata (avoiding duplicate date stamps when already anchored).
+    pub fn format_for_llm(&self) -> String {
+        if self.memories.is_empty() {
+            return String::new();
+        }
+        let mut profiles: Vec<&RecalledMemory> = Vec::new();
+        let mut episodic: Vec<&RecalledMemory> = Vec::new();
+        for m in &self.memories {
+            if m.memory_kind == MemoryKind::Profile {
+                profiles.push(m);
+            } else {
+                episodic.push(m);
+            }
+        }
+
+        let mut sections: Vec<String> = Vec::new();
+        if !profiles.is_empty() {
+            let mut block = String::from("[User & Entity Profiles]\n");
+            for m in profiles {
+                let subj = m
+                    .subject
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("user");
+                let mut hdr = format!("- [{subj}");
+                if let Some(ref ts) = m.event_time {
+                    let ts = ts.trim();
+                    if !ts.is_empty() && !m.content.contains(ts) {
+                        hdr.push_str(" | ");
+                        hdr.push_str(ts);
+                    }
+                }
+                hdr.push_str("] ");
+                block.push_str(&hdr);
+                block.push_str(m.content.trim());
+                block.push('\n');
+            }
+            sections.push(block.trim_end().to_string());
+        }
+
+        if !episodic.is_empty() {
+            let mut block = String::from("[Relevant Memories]\n");
+            for (idx, m) in episodic.iter().enumerate() {
+                if idx > 0 {
+                    block.push_str("\n---\n");
+                }
+                let mut meta_parts: Vec<String> = Vec::new();
+                if let Some(ref sid) = m.source_id {
+                    let sid = sid.trim();
+                    if !sid.is_empty() {
+                        meta_parts.push(format!("Session {sid}"));
+                    }
+                }
+                if let Some(ref ts) = m.event_time {
+                    let ts = ts.trim();
+                    if !ts.is_empty() && !m.content.contains(ts) {
+                        meta_parts.push(format!("Date: {ts}"));
+                    }
+                }
+                if !meta_parts.is_empty() {
+                    block.push_str(&format!("[{}]\n", meta_parts.join(" | ")));
+                }
+                block.push_str(m.content.trim());
+            }
+            sections.push(block.trim_end().to_string());
+        }
+
+        sections.join("\n\n")
+    }
+}
+
 /// Result of storing a single structured 3-layer memory (`remember_structured` or each item in `remember`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StoredMemory {
@@ -313,6 +521,8 @@ pub struct CompactionReport {
     pub removed_dead_keywords: usize,
     pub rebuilt_keyword_blocks: usize,
     pub compacted_summary_blocks: usize,
+    #[serde(default)]
+    pub compacted_profile_blocks: usize,
     pub model_version_switched: bool,
 }
 
@@ -321,11 +531,17 @@ pub struct EngineStats {
     pub namespace: String,
     pub active_memories: usize,
     pub tombstoned_memories: usize,
+    #[serde(default)]
+    pub profile_memories: usize,
     pub total_keywords: usize,
     pub dead_keywords: usize,
     pub keyword_blocks: usize,
     pub summary_blocks_sealed: usize,
     pub summary_blocks_active: usize,
+    #[serde(default)]
+    pub profile_blocks_sealed: usize,
+    #[serde(default)]
+    pub profile_blocks_active: usize,
     pub model_version: String,
     pub dynamic_capacity_threshold: usize,
 }
@@ -338,4 +554,143 @@ pub struct SyncReport {
     pub applied_tombstones: usize,
     pub skipped_duplicates: usize,
     pub files_scanned: usize,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn subject_normalization_canonicalizes_aliases_and_preserves_proper_nouns() {
+        for alias in ["i", "I", "me", "my", "user", "The User", "  我 ", "用户"] {
+            assert_eq!(
+                canonicalize_subject(alias),
+                "user",
+                "alias `{alias}` must canonicalize to `user`"
+            );
+        }
+        assert_eq!(canonicalize_subject("  John  "), "John");
+        assert_eq!(canonicalize_subject("HaroMemory"), "HaroMemory");
+        assert_eq!(canonicalize_subject("   "), "user");
+
+        // Profile always defaults blank/None to Some("user")
+        assert_eq!(
+            normalize_subject(MemoryKind::Profile, None).as_deref(),
+            Some("user")
+        );
+        assert_eq!(
+            normalize_subject(MemoryKind::Profile, Some("   ")).as_deref(),
+            Some("user")
+        );
+        assert_eq!(
+            normalize_subject(MemoryKind::Profile, Some("Caroline")).as_deref(),
+            Some("Caroline")
+        );
+        // Episodic keeps None when absent
+        assert_eq!(normalize_subject(MemoryKind::Episodic, None), None);
+        assert_eq!(
+            normalize_subject(MemoryKind::Episodic, Some("me")).as_deref(),
+            Some("user")
+        );
+    }
+
+    #[test]
+    fn query_intent_precedence_is_strictly_ordered() {
+        assert!(QueryIntent::Inferential.precedence() > QueryIntent::Personalization.precedence());
+        assert!(QueryIntent::Personalization.precedence() > QueryIntent::Aggregation.precedence());
+        assert!(QueryIntent::Aggregation.precedence() > QueryIntent::Factual.precedence());
+    }
+
+    #[test]
+    fn format_for_llm_renders_profiles_first_and_avoids_duplicate_date_prefix() {
+        let resp = RecallResponse {
+            memories: vec![
+                RecalledMemory {
+                    memory_id: 1,
+                    memory_kind: MemoryKind::Episodic,
+                    subject: None,
+                    granularity: ReturnedGranularity::Detail,
+                    content: "[2023/05/08] User visited Tokyo.".into(),
+                    summary: "Visited Tokyo.".into(),
+                    detail: "[2023/05/08] User visited Tokyo.".into(),
+                    confidence: 0.90,
+                    keywords: vec!["Tokyo".into()],
+                    source_id: Some("s1".into()),
+                    event_time: Some("2023/05/08".into()),
+                },
+                RecalledMemory {
+                    memory_id: 2,
+                    memory_kind: MemoryKind::Profile,
+                    subject: Some("   ".into()),
+                    granularity: ReturnedGranularity::Detail,
+                    content: "User is vegetarian and avoids gluten.".into(),
+                    summary: "Vegetarian, avoids gluten.".into(),
+                    detail: "User is vegetarian and avoids gluten.".into(),
+                    confidence: 0.95,
+                    keywords: vec!["diet".into()],
+                    source_id: Some("s2".into()),
+                    event_time: Some("2023/04/01".into()),
+                },
+                RecalledMemory {
+                    memory_id: 3,
+                    memory_kind: MemoryKind::Episodic,
+                    subject: None,
+                    granularity: ReturnedGranularity::Detail,
+                    content: "User bought a Sony A7IV camera.".into(),
+                    summary: "Bought Sony A7IV.".into(),
+                    detail: "User bought a Sony A7IV camera.".into(),
+                    confidence: 0.85,
+                    keywords: vec!["Sony A7IV".into()],
+                    source_id: Some("s3".into()),
+                    event_time: Some("2023/06/01".into()),
+                },
+            ],
+            trace: RecallTrace::default(),
+        };
+
+        let formatted = resp.format_for_llm();
+        let prof_pos = formatted.find("[User & Entity Profiles]").unwrap();
+        let mem_pos = formatted.find("[Relevant Memories]").unwrap();
+        assert!(prof_pos < mem_pos, "profiles section must precede episodic memories");
+        assert!(formatted.contains("- [user | 2023/04/01] User is vegetarian and avoids gluten."));
+        // Memory #1 already starts with [2023/05/08] -> should NOT duplicate date prefix
+        assert!(formatted.contains("[Session s1]\n[2023/05/08] User visited Tokyo."));
+        assert!(!formatted.contains("[Session s1 | Date: 2023/05/08]"));
+        // Memory #3 does NOT start with [2023/06/01] -> SHOULD include date in header
+        assert!(formatted.contains("[Session s3 | Date: 2023/06/01]\nUser bought a Sony A7IV camera."));
+
+        // Empty response renders empty string
+        let empty = RecallResponse {
+            memories: Vec::new(),
+            trace: RecallTrace::default(),
+        };
+        assert_eq!(empty.format_for_llm(), "");
+    }
+
+    #[test]
+    fn legacy_json_deserializes_with_v04_defaults() {
+        let legacy_recalled = serde_json::json!({
+            "memory_id": 42,
+            "granularity": "Detail",
+            "content": "Legacy content",
+            "summary": "Legacy summary",
+            "detail": "Legacy content",
+            "confidence": 0.9,
+            "keywords": ["legacy"],
+            "source_id": null,
+            "event_time": null
+        });
+        let parsed: RecalledMemory = serde_json::from_value(legacy_recalled).unwrap();
+        assert_eq!(parsed.memory_kind, MemoryKind::Episodic);
+        assert_eq!(parsed.subject, None);
+
+        let legacy_report = serde_json::json!({
+            "removed_dead_keywords": 2,
+            "rebuilt_keyword_blocks": 1,
+            "compacted_summary_blocks": 1,
+            "model_version_switched": false
+        });
+        let rep: CompactionReport = serde_json::from_value(legacy_report).unwrap();
+        assert_eq!(rep.compacted_profile_blocks, 0);
+    }
 }

@@ -6,10 +6,10 @@ use std::time::Instant;
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use haro_mem_core::{
-    backend::extract_json_object, CompletionRequest, HaroConfig, HaroEngine, LlmBackend,
-    RememberRequest, SessionTurn, TraversalMode,
+    backend::extract_json_object, tokenizer::estimate_tokens, CompletionRequest, HaroConfig,
+    HaroEngine, LlmBackend, MemoryKind, RememberRequest, SessionTurn, TraversalMode,
 };
-use haro_mem_mcp::OpenAiCompatBackend;
+use haro_mem_mcp::{is_local_loopback, OpenAiCompatBackend};
 use serde_json::{json, Value};
 use tokio::sync::Semaphore;
 
@@ -83,6 +83,9 @@ enum BenchCmd {
         /// Max QA items per category (1=Multi-hop, 2=Temporal, 3=Open-domain, 4=Single-hop)
         #[arg(long, default_value_t = 8)]
         per_category: usize,
+        /// Optional path to dump retrieved contexts JSON and skip internal LLM answering/judging
+        #[arg(long)]
+        dump_contexts: Option<PathBuf>,
     },
     /// Evaluate on official LongMemEval-S (longmemeval_s_cleaned.json)
     Longmemeval {
@@ -353,6 +356,14 @@ async fn answer_and_judge(
     .await
 }
 
+fn truncate_ctx(retrieved_context: &str, max_ctx_chars: usize) -> String {
+    if max_ctx_chars > 0 {
+        retrieved_context.chars().take(max_ctx_chars).collect()
+    } else {
+        retrieved_context.to_string()
+    }
+}
+
 async fn answer_and_judge_typed(
     judge: &Arc<dyn LlmBackend>,
     qtype: &str,
@@ -361,17 +372,11 @@ async fn answer_and_judge_typed(
     retrieved_context: &str,
     max_ctx_chars: usize,
 ) -> (String, bool) {
-    let ctx_trim: String = if max_ctx_chars > 0 {
-        retrieved_context.chars().take(max_ctx_chars).collect()
-    } else {
-        retrieved_context.to_string()
-    };
+    let ctx_trim = truncate_ctx(retrieved_context, max_ctx_chars);
 
-    let ans_sys = if qtype == "single-session-preference" {
-        "You are a helpful personalized assistant. Using the user's background, preferences, and constraints found in the memory context, give a tailored, concrete response to the user's request that directly reflects their personal preferences. If the context has no relevant personal preferences, answer generally."
-    } else {
-        "Answer the question concisely and accurately using ONLY the provided memory context. Include exact dates/names/facts/numbers if present. If the context contains multiple updates over time, report the most recent state. If the context does not contain the answer, say 'I do not know'."
-    };
+    // Single category-blind, loophole-free answer prompt applied identically across BM25, Dense RAG, and Haro
+    // (zero oracle question-type branching in answering; per-category rubrics stay strictly in judge_sys).
+    let ans_sys = "You are a helpful assistant with access to past conversation memories. Answer the user's question grounded strictly in the provided memory context. For preference, recommendation, hypothetical, or open-domain inference questions, tailor your response or draw reasonable commonsense conclusions ONLY when directly supported by cues in the context. If the context does not contain relevant facts or cues to answer the question, NEVER guess or invent information — say 'I do not know'. When multiple updates occur over time, report the most recent state.";
 
     let ans_resp = judge
         .complete(CompletionRequest {
@@ -470,6 +475,32 @@ fn eval_session_recall(retrieved_keys: &HashSet<String>, gold_keys: &HashSet<Str
     (any_hit, all_hit)
 }
 
+fn p95_u64(values: &[u64]) -> u64 {
+    if values.is_empty() {
+        return 0;
+    }
+    let mut sorted = values.to_vec();
+    sorted.sort_unstable();
+    let idx = ((sorted.len() * 95).div_ceil(100)).saturating_sub(1);
+    sorted[idx.min(sorted.len() - 1)]
+}
+
+fn avg_usize(sum: usize, n: usize) -> f64 {
+    if n == 0 {
+        0.0
+    } else {
+        sum as f64 / n as f64
+    }
+}
+
+fn avg_u64(values: &[u64]) -> f64 {
+    if values.is_empty() {
+        0.0
+    } else {
+        values.iter().sum::<u64>() as f64 / values.len() as f64
+    }
+}
+
 // =========================================================================
 // Benchmark 1: Official LoCoMo (ACL 2024)
 // =========================================================================
@@ -478,10 +509,13 @@ async fn run_locomo(
     file: &PathBuf,
     convs_limit: usize,
     per_category: usize,
+    dump_contexts: Option<&PathBuf>,
     backend: Arc<dyn LlmBackend>,
     judge: Arc<dyn LlmBackend>,
 ) -> Result<()> {
     let concurrency = cli.concurrency.max(1);
+    let skip_judge = dump_contexts.is_some();
+    let mut dumped_rows: Vec<Value> = Vec::new();
     let raw_text = std::fs::read_to_string(file).with_context(|| {
         format!(
             "Cannot read LoCoMo dataset `{}`. Download it first (see README.md).",
@@ -505,6 +539,22 @@ async fn run_locomo(
     let mut haro_qa_ok = 0usize;
     let mut haro_prompt_toks = 0usize;
     let mut haro_cached_toks = 0usize;
+    let mut bm25_ctx_toks = 0usize;
+    let mut dense_ctx_toks = 0usize;
+    let mut haro_ctx_toks = 0usize;
+    let mut bm25_sessions_ret = 0usize;
+    let mut dense_sessions_ret = 0usize;
+    let mut haro_sessions_ret = 0usize;
+    let mut haro_llm_calls = 0usize;
+    let mut bm25_lat_ms: Vec<u64> = Vec::new();
+    let mut dense_lat_ms: Vec<u64> = Vec::new();
+    let mut haro_lat_ms: Vec<u64> = Vec::new();
+    let mut dense_ok_recalls = 0usize;
+    let mut haro_ok_recalls = 0usize;
+    let mut total_ing_sessions = 0usize;
+    let mut total_ing_ms = 0u64;
+    let mut total_ing_episodic = 0usize;
+    let mut total_ing_profile = 0usize;
     let mut cat_stats: HashMap<u64, (usize, usize, usize, usize)> = HashMap::new(); // (n, bm25_qa, dense_qa, haro_qa)
 
     for (ci, conv_obj) in raw.iter().take(convs_limit).enumerate() {
@@ -523,11 +573,22 @@ async fn run_locomo(
                 for t in turns_arr {
                     let spk = t["speaker"].as_str().unwrap_or("Speaker");
                     let dia = t["dia_id"].as_str().unwrap_or("");
-                    let msg = t["text"].as_str().unwrap_or("");
-                    text.push_str(&format!("[{dia}] {spk}: {msg}\n"));
+                    let msg = t["text"].as_str().unwrap_or("").trim();
+                    // Official LoCoMo multimodal protocol: include `blip_caption` identically
+                    // across BM25, Dense RAG, and Haro (do NOT include dataset-generation `query`).
+                    let caption = t["blip_caption"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let full_msg = match (msg.is_empty(), caption) {
+                        (false, Some(cap)) => format!("{msg} [Shared photo: {cap}]"),
+                        (true, Some(cap)) => format!("[Shared photo: {cap}]"),
+                        (_, None) => msg.to_string(),
+                    };
+                    text.push_str(&format!("[{dia}] {spk}: {full_msg}\n"));
                     turns.push(SessionTurn {
                         role: spk.to_string(),
-                        content: msg.to_string(),
+                        content: full_msg,
                     });
                 }
                 docs.push(SessionDoc {
@@ -560,6 +621,7 @@ async fn run_locomo(
             main_model_injection_budget: 16_000,
             enable_conflict_resolution: true,
             enable_multihop_recall: true,
+            parallel_profile_scan: !is_local_loopback(&cli.base_url),
             fallback_mode: TraversalMode::FullRecall { timeout_ms: None },
             ..Default::default()
         };
@@ -578,10 +640,20 @@ async fn run_locomo(
             }));
         }
         let mut total_atomic = 0usize;
+        let mut conv_episodic = 0usize;
+        let mut conv_profile = 0usize;
         let mut ing_errors = 0usize;
         for h in handles {
             match h.await {
-                Ok(Ok(r)) => total_atomic += r.extracted_count,
+                Ok(Ok(r)) => {
+                    total_atomic += r.extracted_count;
+                    for m in &r.memories {
+                        match m.memory.memory_kind {
+                            MemoryKind::Profile => conv_profile += 1,
+                            MemoryKind::Episodic => conv_episodic += 1,
+                        }
+                    }
+                }
                 Ok(Err(e)) => {
                     ing_errors += 1;
                     if ing_errors <= 2 {
@@ -594,16 +666,25 @@ async fn run_locomo(
                 }
             }
         }
+        let ing_elapsed_ms = t_ing.elapsed().as_millis() as u64;
+        total_ing_sessions += docs.len();
+        total_ing_ms += ing_elapsed_ms;
+        total_ing_episodic += conv_episodic;
+        total_ing_profile += conv_profile;
         let st = engine.stats()?;
         println!(
-            "  Ingested {} sessions -> {} atomic memories (errors={}) in {:.1}s | keywords={} | summary_blocks=(sealed:{}, active:{})",
+            "  Ingested {} sessions -> {} atomic memories (episodic={}, profile={}, errors={}) in {:.1}s | keywords={} | summary_blocks=(sealed:{}, active:{}) | profile_blocks=(sealed:{}, active:{})",
             docs.len(),
             total_atomic,
+            conv_episodic,
+            conv_profile,
             ing_errors,
-            t_ing.elapsed().as_secs_f64(),
+            ing_elapsed_ms as f64 / 1000.0,
             st.total_keywords,
             st.summary_blocks_sealed,
-            st.summary_blocks_active
+            st.summary_blocks_active,
+            st.profile_blocks_sealed,
+            st.profile_blocks_active
         );
 
         let bm25 = Arc::new(Bm25::build(docs.clone()));
@@ -654,106 +735,245 @@ async fn run_locomo(
             let dense_c = dense.clone();
             let eng_c = engine.clone();
             let j_c = judge.clone();
-            let answer_ctx_chars = cli.answer_ctx_chars;
-            qa_handles.push(tokio::spawn(async move {
-                let cat = qa["category"].as_u64().unwrap_or(0);
-                let q = qa["question"].as_str().unwrap_or("").to_string();
-                let ans = match &qa["answer"] {
-                    Value::String(s) => s.clone(),
-                    other => other.to_string(),
-                };
-                let gold_sessions: HashSet<String> = qa["evidence"]
-                    .as_array()
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|v| v.as_str())
-                            .flat_map(|ev| ev.split(|c: char| c == ';' || c.is_whitespace()))
-                            .filter(|tok| !tok.is_empty())
-                            .map(|tok| tok.split(':').next().unwrap_or(tok).to_string())
-                            .collect()
-                    })
-                    .unwrap_or_default();
+                let answer_ctx_chars = cli.answer_ctx_chars;
+                qa_handles.push(tokio::spawn(async move {
+                    let cat = qa["category"].as_u64().unwrap_or(0);
+                    let q = qa["question"].as_str().unwrap_or("").to_string();
+                    let ans = match &qa["answer"] {
+                        Value::String(s) => s.clone(),
+                        other => other.to_string(),
+                    };
+                    let gold_sessions: HashSet<String> = qa["evidence"]
+                        .as_array()
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|v| v.as_str())
+                                .flat_map(|ev| ev.split(|c: char| c == ';' || c.is_whitespace()))
+                                .filter(|tok| !tok.is_empty())
+                                .map(|tok| tok.split(':').next().unwrap_or(tok).to_string())
+                                .collect()
+                        })
+                        .unwrap_or_default();
 
-                // 1) BM25 Top-K
-                let b_docs = bm25_c.search(&q, top_k);
-                let b_keys: HashSet<String> = b_docs.iter().map(|d| d.session_key.clone()).collect();
-                let (_, b_all) = eval_session_recall(&b_keys, &gold_sessions);
-                let b_ctx = b_docs.iter().map(|d| d.text.as_str()).collect::<Vec<_>>().join("\n---\n");
-                let (_, b_ok) = answer_and_judge(&j_c, &q, &ans, &b_ctx, answer_ctx_chars).await;
+                    // 1) BM25 Top-K
+                    let t_b = Instant::now();
+                    let b_docs = bm25_c.search(&q, top_k);
+                    let b_ms = t_b.elapsed().as_millis() as u64;
+                    let b_keys: HashSet<String> =
+                        b_docs.iter().map(|d| d.session_key.clone()).collect();
+                    let (_, b_all) = eval_session_recall(&b_keys, &gold_sessions);
+                    let b_ctx = b_docs
+                        .iter()
+                        .map(|d| d.text.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n---\n");
+                    let b_toks = estimate_tokens(&truncate_ctx(&b_ctx, answer_ctx_chars));
+                    let b_sess = b_keys.len();
+                    let b_ok = if skip_judge {
+                        false
+                    } else {
+                        answer_and_judge(&j_c, &q, &ans, &b_ctx, answer_ctx_chars)
+                            .await
+                            .1
+                    };
 
-                // 2) Dense Vector RAG Top-K
-                let (d_all, d_ok) = if let Some(ref dr) = dense_c {
-                    match dr.search(&q, top_k).await {
-                        Ok(d_docs) => {
-                            let d_keys: HashSet<String> =
-                                d_docs.iter().map(|d| d.session_key.clone()).collect();
-                            let (_, da) = eval_session_recall(&d_keys, &gold_sessions);
-                            let d_ctx = d_docs
+                    // 2) Dense Vector RAG Top-K
+                    let (d_all, d_ok, d_toks, d_sess, d_ms, d_succeeded, d_ctx_out) =
+                        if let Some(ref dr) = dense_c {
+                            let t_d = Instant::now();
+                            match dr.search(&q, top_k).await {
+                                Ok(d_docs) => {
+                                    let dms = t_d.elapsed().as_millis() as u64;
+                                    let d_keys: HashSet<String> =
+                                        d_docs.iter().map(|d| d.session_key.clone()).collect();
+                                    let (_, da) = eval_session_recall(&d_keys, &gold_sessions);
+                                    let d_ctx = d_docs
+                                        .iter()
+                                        .map(|d| d.text.as_str())
+                                        .collect::<Vec<_>>()
+                                        .join("\n---\n");
+                                    let dtoks =
+                                        estimate_tokens(&truncate_ctx(&d_ctx, answer_ctx_chars));
+                                    let dsess = d_keys.len();
+                                    let dok = if skip_judge {
+                                        false
+                                    } else {
+                                        answer_and_judge(&j_c, &q, &ans, &d_ctx, answer_ctx_chars)
+                                            .await
+                                            .1
+                                    };
+                                    (da, dok, dtoks, dsess, dms, true, d_ctx)
+                                }
+                                Err(e) => {
+                                    eprintln!("    [warn Dense RAG search err: {e}]");
+                                    (false, false, 0, 0, 0, false, String::new())
+                                }
+                            }
+                        } else {
+                            (false, false, 0, 0, 0, false, String::new())
+                        };
+
+                    // 3) Haro
+                    let (
+                        h_all,
+                        h_ok,
+                        route,
+                        cache_ratio,
+                        p_toks,
+                        c_toks,
+                        h_toks,
+                        h_sess,
+                        h_calls,
+                        h_ms,
+                        h_succeeded,
+                        h_ctx_out,
+                    ) = match eng_c.recall(&q).await {
+                        Ok(h_res) => {
+                            let h_keys: HashSet<String> = h_res
+                                .memories
                                 .iter()
-                                .map(|d| d.text.as_str())
-                                .collect::<Vec<_>>()
-                                .join("\n---\n");
-                            let (_, dok) =
-                                answer_and_judge(&j_c, &q, &ans, &d_ctx, answer_ctx_chars).await;
-                            (da, dok)
+                                .filter_map(|m| m.source_id.clone())
+                                .collect();
+                            let (_, ha) = eval_session_recall(&h_keys, &gold_sessions);
+                            let h_ctx = h_res.format_for_llm();
+                            let htoks = estimate_tokens(&truncate_ctx(&h_ctx, answer_ctx_chars));
+                            let hsess = h_keys.len();
+                            let hok = if skip_judge {
+                                false
+                            } else {
+                                answer_and_judge(&j_c, &q, &ans, &h_ctx, answer_ctx_chars)
+                                    .await
+                                    .1
+                            };
+                            (
+                                ha,
+                                hok,
+                                h_res.trace.route,
+                                h_res.trace.prefix_cache_hit_ratio(),
+                                h_res.trace.total_prompt_tokens,
+                                h_res.trace.total_cached_tokens,
+                                htoks,
+                                hsess,
+                                h_res.trace.llm_calls,
+                                h_res.trace.latency_ms,
+                                true,
+                                h_ctx,
+                            )
                         }
                         Err(e) => {
-                            eprintln!("    [warn Dense RAG search err: {e}]");
-                            (false, false)
+                            eprintln!("    [warn Haro recall err: {e}]");
+                            (false, false, None, 0.0, 0, 0, 0, 0, 0, 0, false, String::new())
                         }
-                    }
-                } else {
-                    (false, false)
-                };
+                    };
+                    drop(permit);
+                    (
+                        cat,
+                        q,
+                        ans,
+                        b_all,
+                        b_ok,
+                        b_toks,
+                        b_sess,
+                        b_ms,
+                        b_ctx,
+                        d_all,
+                        d_ok,
+                        d_toks,
+                        d_sess,
+                        d_ms,
+                        d_succeeded,
+                        d_ctx_out,
+                        h_all,
+                        h_ok,
+                        route,
+                        cache_ratio,
+                        p_toks,
+                        c_toks,
+                        h_toks,
+                        h_sess,
+                        h_calls,
+                        h_ms,
+                        h_succeeded,
+                        h_ctx_out,
+                    )
+                }));
+            }
 
-                // 3) Haro
-                let (h_all, h_ok, route, cache_ratio, p_toks, c_toks) = match eng_c.recall(&q).await {
-                    Ok(h_res) => {
-                        let h_keys: HashSet<String> = h_res
-                            .memories
-                            .iter()
-                            .filter_map(|m| m.source_id.clone())
-                            .collect();
-                        let (_, ha) = eval_session_recall(&h_keys, &gold_sessions);
-                        let h_ctx = h_res
-                            .memories
-                            .iter()
-                            .map(|m| m.content.as_str())
-                            .collect::<Vec<_>>()
-                            .join("\n---\n");
-                        let (_, hok) =
-                            answer_and_judge(&j_c, &q, &ans, &h_ctx, answer_ctx_chars).await;
-                        (
-                            ha,
-                            hok,
-                            h_res.trace.route,
-                            h_res.trace.prefix_cache_hit_ratio(),
-                            h_res.trace.total_prompt_tokens,
-                            h_res.trace.total_cached_tokens,
-                        )
-                    }
-                    Err(e) => {
-                        eprintln!("    [warn Haro recall err: {e}]");
-                        (false, false, None, 0.0, 0, 0)
-                    }
-                };
-                drop(permit);
-                (cat, q, b_all, b_ok, d_all, d_ok, h_all, h_ok, route, cache_ratio, p_toks, c_toks)
-            }));
-        }
-
-        for h in qa_handles {
-            let (cat, q, b_all, b_ok, d_all, d_ok, h_all, h_ok, route, cache_ratio, p_toks, c_toks) =
-                h.await?;
-            total_q += 1;
+            for h in qa_handles {
+                let (
+                    cat,
+                    q,
+                    ans,
+                    b_all,
+                    b_ok,
+                    b_toks,
+                    b_sess,
+                    b_ms,
+                    b_ctx,
+                    d_all,
+                    d_ok,
+                    d_toks,
+                    d_sess,
+                    d_ms,
+                    d_succeeded,
+                    d_ctx_out,
+                    h_all,
+                    h_ok,
+                    route,
+                    cache_ratio,
+                    p_toks,
+                    c_toks,
+                    h_toks,
+                    h_sess,
+                    h_calls,
+                    h_ms,
+                    h_succeeded,
+                    h_ctx_out,
+                ) = h.await?;
+                total_q += 1;
+                if skip_judge {
+                    dumped_rows.push(json!({
+                        "id": total_q,
+                        "conv": ci,
+                        "category": cat,
+                        "question": q,
+                        "gold_answer": ans,
+                        "bm25_rec": b_all,
+                        "dense_rec": d_all,
+                        "haro_rec": h_all,
+                        "haro_route": route.map(|r| format!("{r:?}")),
+                        "bm25_toks": b_toks,
+                        "dense_toks": d_toks,
+                        "haro_toks": h_toks,
+                        "bm25_ctx": truncate_ctx(&b_ctx, cli.answer_ctx_chars),
+                        "dense_ctx": truncate_ctx(&d_ctx_out, cli.answer_ctx_chars),
+                        "haro_ctx": truncate_ctx(&h_ctx_out, cli.answer_ctx_chars),
+                    }));
+                }
             if b_all { bm25_rec_all += 1; }
             if b_ok { bm25_qa_ok += 1; }
+            bm25_ctx_toks += b_toks;
+            bm25_sessions_ret += b_sess;
+            bm25_lat_ms.push(b_ms);
             if d_all { dense_rec_all += 1; }
             if d_ok { dense_qa_ok += 1; }
+            if d_succeeded {
+                dense_ok_recalls += 1;
+                dense_ctx_toks += d_toks;
+                dense_sessions_ret += d_sess;
+                dense_lat_ms.push(d_ms);
+            }
             if h_all { haro_rec_all += 1; }
             if h_ok { haro_qa_ok += 1; }
-            haro_prompt_toks += p_toks;
-            haro_cached_toks += c_toks;
+            if h_succeeded {
+                haro_ok_recalls += 1;
+                haro_prompt_toks += p_toks;
+                haro_cached_toks += c_toks;
+                haro_ctx_toks += h_toks;
+                haro_sessions_ret += h_sess;
+                haro_llm_calls += h_calls;
+                haro_lat_ms.push(h_ms);
+            }
 
             let entry = cat_stats.entry(cat).or_insert((0, 0, 0, 0));
             entry.0 += 1;
@@ -811,6 +1031,39 @@ async fn run_locomo(
         haro_cached_toks,
         haro_prompt_toks
     );
+    println!("\nFairness & Cost Telemetry:");
+    println!(
+        "  BM25  : AvgCtxTok={:.0} | AvgSessions={:.2} | AvgLat={:.1}ms | P95Lat={}ms",
+        avg_usize(bm25_ctx_toks, total_q),
+        avg_usize(bm25_sessions_ret, total_q),
+        avg_u64(&bm25_lat_ms),
+        p95_u64(&bm25_lat_ms),
+    );
+    if cli.embed_url.is_some() {
+        println!(
+            "  Dense : AvgCtxTok={:.0} | AvgSessions={:.2} | AvgLat={:.1}ms | P95Lat={}ms",
+            avg_usize(dense_ctx_toks, dense_ok_recalls),
+            avg_usize(dense_sessions_ret, dense_ok_recalls),
+            avg_u64(&dense_lat_ms),
+            p95_u64(&dense_lat_ms),
+        );
+    }
+    println!(
+        "  Haro  : AvgCtxTok={:.0} | AvgSessions={:.2} | AvgLLMCalls={:.2} | AvgLat={:.1}ms | P95Lat={}ms",
+        avg_usize(haro_ctx_toks, haro_ok_recalls),
+        avg_usize(haro_sessions_ret, haro_ok_recalls),
+        avg_usize(haro_llm_calls, haro_ok_recalls),
+        avg_u64(&haro_lat_ms),
+        p95_u64(&haro_lat_ms),
+    );
+    println!(
+        "  Haro Ingestion: {} sessions | AvgIngTime/Session={:.0}ms | Extracted={} (episodic={}, profile={})",
+        total_ing_sessions,
+        if total_ing_sessions > 0 { total_ing_ms as f64 / total_ing_sessions as f64 } else { 0.0 },
+        total_ing_episodic + total_ing_profile,
+        total_ing_episodic,
+        total_ing_profile,
+    );
     println!("\nPer-Category QA Accuracy:");
     let cat_names = [
         (1, "Multi-hop"),
@@ -827,11 +1080,21 @@ async fn run_locomo(
             }
         }
     }
+    if let Some(dump_path) = dump_contexts {
+        if let Some(parent) = dump_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        std::fs::write(dump_path, serde_json::to_string_pretty(&dumped_rows)?)?;
+        println!(
+            "\nDumped {} LoCoMo retrieved context rows to {}",
+            dumped_rows.len(),
+            dump_path.display()
+        );
+    }
     Ok(())
 }
-
-// =========================================================================
-// Benchmark 2: Official LongMemEval-S (ICLR 2025)
 // =========================================================================
 async fn run_longmemeval(
     cli: &Cli,
@@ -877,6 +1140,23 @@ async fn run_longmemeval(
     let mut haro_qa_ok = 0usize;
     let mut haro_prompt_toks = 0usize;
     let mut haro_cached_toks = 0usize;
+    let mut bm25_ctx_toks = 0usize;
+    let mut dense_ctx_toks = 0usize;
+    let mut haro_ctx_toks = 0usize;
+    let mut bm25_sessions_ret = 0usize;
+    let mut dense_sessions_ret = 0usize;
+    let mut haro_sessions_ret = 0usize;
+    let mut haro_llm_calls = 0usize;
+    let mut bm25_lat_ms: Vec<u64> = Vec::new();
+    let mut dense_lat_ms: Vec<u64> = Vec::new();
+    let mut haro_lat_ms: Vec<u64> = Vec::new();
+    let mut dense_ok_recalls = 0usize;
+    let mut haro_ok_recalls = 0usize;
+    let mut total_ing_sessions = 0usize;
+    let mut total_ing_ms = 0u64;
+    let mut total_ing_episodic = 0usize;
+    let mut total_ing_profile = 0usize;
+    let mut abs_stats: (usize, usize, usize, usize) = (0, 0, 0, 0); // (n, bm25_ok, dense_ok, haro_ok)
     let mut type_stats: HashMap<String, (usize, usize, usize, usize)> = HashMap::new();
 
     for (qi, item) in picked.iter().enumerate() {
@@ -955,6 +1235,7 @@ async fn run_longmemeval(
             main_model_injection_budget: 16_000,
             enable_conflict_resolution: true,
             enable_multihop_recall: true,
+            parallel_profile_scan: !is_local_loopback(&cli.base_url),
             fallback_mode: TraversalMode::FullRecall { timeout_ms: None },
             ..Default::default()
         };
@@ -978,10 +1259,20 @@ async fn run_longmemeval(
             }));
         }
         let mut total_atomic = 0usize;
+        let mut q_episodic = 0usize;
+        let mut q_profile = 0usize;
         let mut ing_errors = 0usize;
         for h in handles {
             match h.await {
-                Ok(Ok(r)) => total_atomic += r.extracted_count,
+                Ok(Ok(r)) => {
+                    total_atomic += r.extracted_count;
+                    for m in &r.memories {
+                        match m.memory.memory_kind {
+                            MemoryKind::Profile => q_profile += 1,
+                            MemoryKind::Episodic => q_episodic += 1,
+                        }
+                    }
+                }
                 Ok(Err(e)) => {
                     ing_errors += 1;
                     if ing_errors <= 2 {
@@ -994,24 +1285,35 @@ async fn run_longmemeval(
                 }
             }
         }
+        let ing_elapsed_ms = t_ing.elapsed().as_millis() as u64;
+        total_ing_sessions += docs.len();
+        total_ing_ms += ing_elapsed_ms;
+        total_ing_episodic += q_episodic;
+        total_ing_profile += q_profile;
         eprintln!(
-            "  [Q{:02} ingested {} sessions -> {} atomic memories (errors={}) in {:.1}s]",
+            "  [Q{:02} ingested {} sessions -> {} atomic memories (episodic={}, profile={}, errors={}) in {:.1}s]",
             total_q,
             docs.len(),
             total_atomic,
+            q_episodic,
+            q_profile,
             ing_errors,
-            t_ing.elapsed().as_secs_f64()
+            ing_elapsed_ms as f64 / 1000.0
         );
 
         let q_with_date = format!("(Current date: {qdate}) {question}");
 
         // 1) BM25 Top-K (use clean raw question for retrieval; date-anchored question for answering)
         let bm25 = Bm25::build(docs.clone());
+        let t_b = Instant::now();
         let b_docs = bm25.search(question, cli.top_k);
+        bm25_lat_ms.push(t_b.elapsed().as_millis() as u64);
         let b_keys: HashSet<String> = b_docs.iter().map(|d| d.session_key.clone()).collect();
+        bm25_sessions_ret += b_keys.len();
         let (_, b_all) = eval_session_recall(&b_keys, &gold_sids);
         if b_all { bm25_rec_all += 1; }
         let b_ctx = b_docs.iter().map(|d| d.text.as_str()).collect::<Vec<_>>().join("\n---\n");
+        bm25_ctx_toks += estimate_tokens(&truncate_ctx(&b_ctx, cli.answer_ctx_chars));
         let (_, b_ok) = answer_and_judge_typed(
             &judge,
             judge_qtype,
@@ -1033,38 +1335,45 @@ async fn run_longmemeval(
             )
             .await
             {
-                Ok(dr) => match dr.search(question, cli.top_k).await {
-                    Ok(d_docs) => {
-                        let d_keys: HashSet<String> =
-                            d_docs.iter().map(|d| d.session_key.clone()).collect();
-                        let (_, da) = eval_session_recall(&d_keys, &gold_sids);
-                        if da {
-                            dense_rec_all += 1;
+                Ok(dr) => {
+                    let t_d = Instant::now();
+                    match dr.search(question, cli.top_k).await {
+                        Ok(d_docs) => {
+                            dense_ok_recalls += 1;
+                            dense_lat_ms.push(t_d.elapsed().as_millis() as u64);
+                            let d_keys: HashSet<String> =
+                                d_docs.iter().map(|d| d.session_key.clone()).collect();
+                            dense_sessions_ret += d_keys.len();
+                            let (_, da) = eval_session_recall(&d_keys, &gold_sids);
+                            if da {
+                                dense_rec_all += 1;
+                            }
+                            let d_ctx = d_docs
+                                .iter()
+                                .map(|d| d.text.as_str())
+                                .collect::<Vec<_>>()
+                                .join("\n---\n");
+                            dense_ctx_toks += estimate_tokens(&truncate_ctx(&d_ctx, cli.answer_ctx_chars));
+                            let (_, dok) = answer_and_judge_typed(
+                                &judge,
+                                judge_qtype,
+                                &q_with_date,
+                                &gold_answer,
+                                &d_ctx,
+                                cli.answer_ctx_chars,
+                            )
+                            .await;
+                            if dok {
+                                dense_qa_ok += 1;
+                            }
+                            (da, dok)
                         }
-                        let d_ctx = d_docs
-                            .iter()
-                            .map(|d| d.text.as_str())
-                            .collect::<Vec<_>>()
-                            .join("\n---\n");
-                        let (_, dok) = answer_and_judge_typed(
-                            &judge,
-                            judge_qtype,
-                            &q_with_date,
-                            &gold_answer,
-                            &d_ctx,
-                            cli.answer_ctx_chars,
-                        )
-                        .await;
-                        if dok {
-                            dense_qa_ok += 1;
+                        Err(e) => {
+                            eprintln!("    [warn Dense RAG search err: {e}]");
+                            (false, false)
                         }
-                        (da, dok)
                     }
-                    Err(e) => {
-                        eprintln!("    [warn Dense RAG search err: {e}]");
-                        (false, false)
-                    }
-                },
+                }
                 Err(e) => {
                     eprintln!("    [warn Dense RAG build err: {e}]");
                     (false, false)
@@ -1074,26 +1383,26 @@ async fn run_longmemeval(
             (false, false)
         };
 
-        // 3) Haro (with atomic `remember` + conflict resolution + multi-hop recall)
+        // 3) Haro (with dual-stream `remember` + conflict resolution + Channel B + multi-hop recall)
         let (h_all, h_ok, h_route) = match engine.recall(&q_with_date).await {
             Ok(h_res) => {
+                haro_ok_recalls += 1;
                 haro_prompt_toks += h_res.trace.total_prompt_tokens;
                 haro_cached_toks += h_res.trace.total_cached_tokens;
+                haro_llm_calls += h_res.trace.llm_calls;
+                haro_lat_ms.push(h_res.trace.latency_ms);
                 let h_keys: HashSet<String> = h_res
                     .memories
                     .iter()
                     .filter_map(|m| m.source_id.clone())
                     .collect();
+                haro_sessions_ret += h_keys.len();
                 let (_, ha) = eval_session_recall(&h_keys, &gold_sids);
                 if ha {
                     haro_rec_all += 1;
                 }
-                let h_ctx = h_res
-                    .memories
-                    .iter()
-                    .map(|m| m.content.as_str())
-                    .collect::<Vec<_>>()
-                    .join("\n---\n");
+                let h_ctx = h_res.format_for_llm();
+                haro_ctx_toks += estimate_tokens(&truncate_ctx(&h_ctx, cli.answer_ctx_chars));
                 let (_, hok) = answer_and_judge_typed(
                     &judge,
                     judge_qtype,
@@ -1119,6 +1428,12 @@ async fn run_longmemeval(
         if b_ok { entry.1 += 1; }
         if d_ok { entry.2 += 1; }
         if h_ok { entry.3 += 1; }
+        if is_abstention {
+            abs_stats.0 += 1;
+            if b_ok { abs_stats.1 += 1; }
+            if d_ok { abs_stats.2 += 1; }
+            if h_ok { abs_stats.3 += 1; }
+        }
 
         let dense_col = if cli.embed_url.is_some() {
             format!(
@@ -1174,6 +1489,39 @@ async fn run_longmemeval(
         "  Haro recall tokens: cached={haro_cached_toks} / prompt={haro_prompt_toks} ({:.1}%)",
         if haro_prompt_toks > 0 { haro_cached_toks as f64 / haro_prompt_toks as f64 * 100.0 } else { 0.0 }
     );
+    println!("\nFairness & Cost Telemetry:");
+    println!(
+        "  BM25  : AvgCtxTok={:.0} | AvgSessions={:.2} | AvgLat={:.1}ms | P95Lat={}ms",
+        avg_usize(bm25_ctx_toks, total_q),
+        avg_usize(bm25_sessions_ret, total_q),
+        avg_u64(&bm25_lat_ms),
+        p95_u64(&bm25_lat_ms),
+    );
+    if cli.embed_url.is_some() {
+        println!(
+            "  Dense : AvgCtxTok={:.0} | AvgSessions={:.2} | AvgLat={:.1}ms | P95Lat={}ms",
+            avg_usize(dense_ctx_toks, dense_ok_recalls),
+            avg_usize(dense_sessions_ret, dense_ok_recalls),
+            avg_u64(&dense_lat_ms),
+            p95_u64(&dense_lat_ms),
+        );
+    }
+    println!(
+        "  Haro  : AvgCtxTok={:.0} | AvgSessions={:.2} | AvgLLMCalls={:.2} | AvgLat={:.1}ms | P95Lat={}ms",
+        avg_usize(haro_ctx_toks, haro_ok_recalls),
+        avg_usize(haro_sessions_ret, haro_ok_recalls),
+        avg_usize(haro_llm_calls, haro_ok_recalls),
+        avg_u64(&haro_lat_ms),
+        p95_u64(&haro_lat_ms),
+    );
+    println!(
+        "  Haro Ingestion: {} sessions | AvgIngTime/Session={:.0}ms | Extracted={} (episodic={}, profile={})",
+        total_ing_sessions,
+        if total_ing_sessions > 0 { total_ing_ms as f64 / total_ing_sessions as f64 } else { 0.0 },
+        total_ing_episodic + total_ing_profile,
+        total_ing_episodic,
+        total_ing_profile,
+    );
     println!("\nPer-Type QA Accuracy:");
     let mut keys: Vec<_> = type_stats.keys().cloned().collect();
     keys.sort();
@@ -1184,6 +1532,16 @@ async fn run_longmemeval(
         } else {
             println!("  {:<26}: BM25={b}/{n} | Dense=N/A | Haro={h}/{n}", k);
         }
+    }
+    let (an, ab, ad, ah) = abs_stats;
+    if an > 0 {
+        if cli.embed_url.is_some() {
+            println!("  {:<26}: BM25={ab}/{an} | Dense={ad}/{an} | Haro={ah}/{an}", "abstention (*_abs subset)");
+        } else {
+            println!("  {:<26}: BM25={ab}/{an} | Dense=N/A | Haro={ah}/{an}", "abstention (*_abs subset)");
+        }
+    } else {
+        println!("  {:<26}: (0 *_abs items in current stratified slice)", "abstention (*_abs subset)");
     }
 
     Ok(())
@@ -1209,7 +1567,19 @@ async fn main() -> Result<()> {
             file,
             convs,
             per_category,
-        } => run_locomo(&cli, file, *convs, *per_category, backend, judge).await,
+            dump_contexts,
+        } => {
+            run_locomo(
+                &cli,
+                file,
+                *convs,
+                *per_category,
+                dump_contexts.as_ref(),
+                backend,
+                judge,
+            )
+            .await
+        }
         BenchCmd::Longmemeval { file, per_category } => {
             run_longmemeval(&cli, file, *per_category, backend, judge).await
         }

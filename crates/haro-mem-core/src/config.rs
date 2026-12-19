@@ -1,4 +1,19 @@
+use crate::types::BlockTokenLimits;
 use serde::{Deserialize, Serialize};
+
+/// Triggering policy for Channel B (VRAM-cached append-only `BlockKind::Profile` prefix scan).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProfileScanPolicy {
+    /// Post-Step-1 intent-gated: runs Channel B alongside Step 2A on `Personalization | Inferential`,
+    /// 0 extra calls on `Factual | Aggregation` (with pre-fallback safety net when Channel A yields 0 hits).
+    #[default]
+    Auto,
+    /// Always run Channel B on Pass 1 (post-filtered by Step-1 intent to protect abstention).
+    AlwaysParallel,
+    /// Disable Channel B profile prefix scan (profile rows remain reachable via keyword & SQL subject lookup).
+    Off,
+}
 
 /// Completion strategy for chunked summary fallback traversal.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -33,6 +48,14 @@ fn default_max_output_tokens() -> usize {
     16_384
 }
 
+fn default_profile_block_token_limit() -> usize {
+    4_096
+}
+
+fn default_max_profile_blocks_per_recall() -> usize {
+    3
+}
+
 /// Configuration for the Haro hierarchical prefix-KV-cached memory engine.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HaroConfig {
@@ -62,6 +85,26 @@ pub struct HaroConfig {
 
     /// Max tokens per summary block before sealing (read-only) and opening a new active tail block.
     pub summary_block_token_limit: usize,
+
+    /// Max tokens per enduring profile block before sealing (to HostRam) and opening a new VRAM tail block.
+    /// Defaults to `4096` (clamped <= `dynamic_capacity_threshold() / 2` in `HaroEngine`) so profile
+    /// prefix scans stay safely inside 32K context windows.
+    #[serde(default = "default_profile_block_token_limit")]
+    pub profile_block_token_limit: usize,
+
+    /// Channel B profile prefix scan policy (`auto` [default] | `always_parallel` | `off`).
+    #[serde(default)]
+    pub profile_scan_policy: ProfileScanPolicy,
+
+    /// Whether Channel B may run concurrently with Step 2A (`route_candidates`) via zero-unsafe `join2`.
+    /// Defaults to `false` (safe for library embedders, UniFFI mobile, and local `concurrency=1` servers);
+    /// MCP/CLI/bench auto-enable it for remote non-loopback endpoints.
+    #[serde(default)]
+    pub parallel_profile_scan: bool,
+
+    /// Max number of `BlockKind::Profile` blocks scanned by Channel B per recall (default `3`, hottest/newest first).
+    #[serde(default = "default_max_profile_blocks_per_recall")]
+    pub max_profile_blocks_per_recall: usize,
 
     /// Sliding window size (number of recent queries) used to compute block hit rate H(Bi).
     pub hit_rate_window_queries: usize,
@@ -129,6 +172,10 @@ impl Default for HaroConfig {
             main_model_injection_budget: 6_144,
             keyword_block_token_limit: 65_536,
             summary_block_token_limit: 16_384,
+            profile_block_token_limit: default_profile_block_token_limit(),
+            profile_scan_policy: ProfileScanPolicy::Auto,
+            parallel_profile_scan: false,
+            max_profile_blocks_per_recall: default_max_profile_blocks_per_recall(),
             hit_rate_window_queries: 100,
             active_block_cold_start_boost: 0.25,
             keyword_compaction_threshold: 0.15,
@@ -156,5 +203,21 @@ impl HaroConfig {
             .min(self.latency_token_budget)
             .min(self.cost_token_budget)
             .max(256)
+    }
+
+    /// Clamped per-kind block token limits threaded across writes, compaction, and Op-Log sync.
+    pub fn block_token_limits(&self) -> BlockTokenLimits {
+        let profile_cap = (self.dynamic_capacity_threshold() / 2).max(16);
+        BlockTokenLimits {
+            keyword: self.keyword_block_token_limit.max(16),
+            summary: self.summary_block_token_limit.max(16),
+            profile: self.profile_block_token_limit.clamp(16, profile_cap),
+        }
+    }
+
+    /// Capped output budget for lightweight JSON classification calls (keyword selection, profile scan,
+    /// multi-hop decision) so `prefix_tokens + max_tokens` never overflows 32K context windows.
+    pub fn classification_max_output_tokens(&self) -> usize {
+        self.max_output_tokens.clamp(256, 2_048)
     }
 }

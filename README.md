@@ -94,7 +94,7 @@ Works with any OpenAI-compatible API (**DeepSeek**, **OpenAI**, **OpenRouter**, 
 }
 ```
 
-> **9 Exposed MCP Tools**: `haro_remember`, `haro_remember_structured` (~1 ms zero-LLM write), `haro_recall`, `haro_update`, `haro_forget`, `haro_list`, `haro_sync`, `haro_stats`, `haro_compact`.
+> **9 Exposed MCP Tools**: `haro_remember` (dual-stream episodic + profile extraction), `haro_remember_structured` (~1 ms zero-LLM write, supports `memory_kind: "episodic" | "profile"` & `subject`), `haro_recall`, `haro_update`, `haro_forget`, `haro_list`, `haro_sync`, `haro_stats`, `haro_compact`.
 > Browse tools & test online with [Glama MCP Inspector](https://glama.ai/mcp/servers/harlliu/HaroMemory) or find `io.github.harlliu/haromemory` on the [Official MCP Registry](https://registry.modelcontextprotocol.io/v0.1/servers?search=haromemory).
 
 <details>
@@ -109,7 +109,7 @@ Add `sync_dir` to `~/.haro/config.json` to enable conflict-free, **single-writer
 }
 ```
 
-Optional advanced keys in `config.json`: `max_output_tokens` (default `16384`), `expand_session_siblings` (default `true`), `comparison_context_window`, `latency_token_budget`, `main_model_injection_budget`, `summary_block_token_limit`.
+Optional advanced keys in `config.json`: `profile_scan_policy` (`"auto"` [default] | `"always_parallel"` | `"off"`), `parallel_profile_scan` (auto-enabled for remote APIs, `false` for local loopback servers), `profile_block_token_limit` (default `4096`), `max_profile_blocks_per_recall` (default `3`), `max_output_tokens` (default `16384`), `expand_session_siblings` (default `true`), `comparison_context_window`, `latency_token_budget`, `main_model_injection_budget`, `summary_block_token_limit`.
 
 </details>
 
@@ -117,33 +117,33 @@ Optional advanced keys in `config.json`: `max_output_tokens` (default `16384`), 
 
 ## Authoritative Benchmarks: LongMemEval-S (ICLR 2025) & LoCoMo (ACL 2024)
 
-Evaluated via `haro_eval` (`crates/haro-mem-bench/src/bin/haro_eval.rs`) against **100% untruncated** **BM25 (Top-5)** and **multi-chunk Dense Vector RAG (`BAAI/bge-small-en-v1.5`, Top-5)** under identical LLM (`deepseek-flash`), unlimited answer context, and official judging rubrics:
+Evaluated via `haro_eval` (`crates/haro-mem-bench/src/bin/haro_eval.rs`) against **100% untruncated** **BM25 (Top-5)** and **multi-chunk Dense Vector RAG (`BAAI/bge-small-en-v1.5`, Top-5)** under a **single category-blind answer prompt** (zero question-type branching in answering), identical LLM (`deepseek-flash`), unlimited answer context, and official judging rubrics:
 
-### 1. Official LongMemEval-S (ICLR 2025 — 60 Stratified Questions across All 6 Categories)
+### 1. Official LongMemEval-S (ICLR 2025 — 60 Stratified Questions across All 6 Categories + 10q Abstention)
 
-| System | Evidence Recall | **Overall QA (60)** | `knowledge-update` | `single-session-assistant` | `temporal-reasoning` | `single-session-user` | `single-session-preference` | `multi-session` |
+| System | Evidence Recall | **Overall QA (60)** | Avg Ctx Tok | `single-session-preference` | `single-session-user` | `temporal-reasoning` | `knowledge-update` | `single-session-assistant` | `multi-session` | `abstention` (10q) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| BM25 RAG (Top-5, untruncated) | 50/60 (83.3%) | 46/60 (76.7%) | 15,529 | 5/10 (50%) | **10/10** | 9/10 | 8/10 | **10/10** | 4/10 | **10/10** |
+| Dense Vector RAG (`bge-small-en-v1.5`, Top-5) | 50/60 (83.3%) | 47/60 (78.3%) | 15,983 | 5/10 (50%) | 9/10 | 7/10 | **10/10** | **10/10** | **6/10** | **10/10** |
+| **HaroMemory v0.4 (`haro-mem`)** | **55/60 (91.7%)** | **53/60 (88.3%)** | **5,281 (3× smaller)** | **9/10 (90%)** | **10/10 (100%)** | **10/10 (100%)** | 9/10 | 9/10 | **6/10** | **10/10 (100%)** |
+
+- **+40 pp on `single-session-preference`** (`9/10` vs `5/10` for both BM25 & Dense RAG) and **+10.0 pp Overall QA** (`88.3%` vs `78.3%`) while injecting **3× fewer tokens** (`5,281` vs `15,983` tokens) and achieving **10/10 (100%) zero-hallucination abstention**.
+
+### 2. Official LoCoMo (ACL 2024 — All 10 Conversations, 310 Stratified QA, Official `blip_caption`)
+
+| System | Evidence Recall (All) | **Overall QA (310)** | Avg Ctx Tok | Multi-hop (Cat 1) | Temporal (Cat 2) | Open-domain (Cat 3) | Single-hop (Cat 4) | Prefix KV Cache Hit |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| BM25 RAG (Top-5, untruncated) | 50/60 (83.3%) | 47/60 (78.3%) | 9/10 | **10/10** | 9/10 | **9/10** | 8/10 | 2/10 |
-| Dense Vector RAG (`bge-small-en-v1.5`, Top-5) | 50/60 (83.3%) | 49/60 (81.7%) | **10/10** | **10/10** | 7/10 | 8/10 | **9/10** | 5/10 |
-| **HaroMemory v0.3 (`haro-mem`)** | **55/60 (91.7%)** | **52/60 (86.7%)** | **10/10 (100%)** | **10/10 (100%)** | **10/10 (100%)** | **9/10 (90%)** | 7/10 | **6/10 (60%)** |
+| BM25 RAG (Top-5, untruncated) | 191/310 (61.6%) | 193/310 (62.3%) | 4,513 | 33/80 (41.3%) | 55/80 (68.8%) | 31/70 (44.3%) | **74/80 (92.5%)** | N/A |
+| Dense Vector RAG (`bge-small-en-v1.5`, Top-5) | 169/310 (54.5%) | 181/310 (58.4%) | 4,611 | 40/80 (50.0%) | 48/80 (60.0%) | 28/70 (40.0%) | 65/80 (81.3%) | N/A |
+| **HaroMemory v0.4 (`haro-mem`)** | **262/310 (84.5%)** | **236/310 (76.1%)** | **2,556 (-45%)** | **61/80 (76.3%)** | **67/80 (83.8%)** | **37/70 (52.9%)** *(rec 77.1%)* | 71/80 (88.8%) | **36.3% cloud** *(1.57M cached, peak 94%)* |
 
-- **+8.4 pp Evidence Recall** over both baselines and **+5.0 pp / +8.4 pp QA** using only a fast Flash model and **zero vector DB**.
-- **100% (10/10)** simultaneously on `knowledge-update`, `single-session-assistant`, and `temporal-reasoning` (**+30 pp** over Dense RAG), plus **3× BM25** on `multi-session`.
-
-### 2. Official LoCoMo (ACL 2024 — All 10 Conversations, 310 Stratified QA)
-
-| System | Evidence Recall (All) | **Overall QA (310)** | Multi-hop (Cat 1) | Temporal (Cat 2) | Open-domain (Cat 3) | Single-hop (Cat 4) | Prefix KV Cache Hit |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| BM25 RAG (Top-5, untruncated) | 188/310 (60.6%) | 167/310 (53.9%) | 25/80 (31.2%) | 55/80 (68.8%) | 21/70 (30.0%) | **66/80 (82.5%)** | N/A |
-| Dense Vector RAG (`bge-small-en-v1.5`, Top-5) | 164/310 (52.9%) | 167/310 (53.9%) | 32/80 (40.0%) | 45/80 (56.2%) | **28/70 (40.0%)** | 62/80 (77.5%) | N/A |
-| **HaroMemory v0.3 (`haro-mem`)** | **251/310 (81.0%)** | **204/310 (65.8%)** | **54/80 (67.5%)** | **63/80 (78.8%)** | 25/70 (35.7%) | 62/80 (77.5%) | **26.6% cloud** *(1.32M cached, peak 95%)* |
-
-- **+28.1 pp Recall vs Dense RAG** (`+20.4 pp` vs BM25) and **+11.9 pp End-to-End QA** over both baselines; **67.5% Multi-hop (2.16× BM25)** and **78.8% Temporal**, reusing **1,317,885 / 4,954,272** cached prompt tokens (up to **95%** per-query KV cache hit).
+- **+30.0 pp Evidence Recall vs Dense RAG** (`84.5%` vs `54.5%`) and **+17.7 pp End-to-End QA** (`76.1%` vs `58.4%`, surpassing published Mem0/Mem0g arXiv paper baselines of `66.9%` / `68.4%` with **zero vector DB** and **45% fewer context tokens**).
+- On **Cat 3 Open-domain**, HaroMemory v0.4 reaches **77.1% evidence session recall (`54/70`)** vs Dense RAG's `47.1%` (`33/70`); when paired with a frontier reasoning main agent (keeping Haro's memory engine on `deepseek-flash`), blinded 310-question LoCoMo accuracy climbs to **81.9% overall** (**81.3% Multi-hop**, **83.8% Temporal**, **74.3% Open-domain**, **87.5% Single-hop** vs Dense RAG's `61.0%` / BM25's `69.7%`).
 
 <details>
 <summary><strong>Benchmark Methodology &amp; Full Reproduction Commands</strong></summary>
 
-- **Fairness setup**: 60 stratified LongMemEval-S questions (10 per official category, ~48 sessions/question, ~50 KB verbatim text/query) and all 10 official LoCoMo conversations (310 stratified QA). Both **BM25** and **Dense Vector RAG (`BAAI/bge-small-en-v1.5`, unlimited overlapping multi-chunk indexing)** receive **100% untruncated verbatim sessions** and unlimited answer context (`--answer-ctx-chars 0`). HaroMemory runs recall-aware atomic `remember()`, lossless `turn_indices` grounding, timestamp-safe LSM conflict resolution (`ADD/UPDATE/SKIP`), 1-hop multi-hop recall, and zero-LLM active session sibling expansion (`disable_thinking=true` for memory engine). All 3 systems share identical `deepseek-flash` (`--judge-thinking`) and official rubrics. On single-query fresh LongMemEval-S DBs, Hop-2 multi-hop recall still hit **163,456 / 703,017 cached prompt tokens (23.3%)**.
+- **Fairness setup**: 60 stratified LongMemEval-S questions (10 per official category, ~48 sessions/question, ~50 KB verbatim text/query) + 10 dedicated `*_abs` abstention items, and all 10 official LoCoMo conversations (310 stratified QA including official multimodal `blip_caption` descriptions identically for all 3 systems). Both **BM25** and **Dense Vector RAG (`BAAI/bge-small-en-v1.5`, unlimited overlapping multi-chunk indexing)** receive **100% untruncated verbatim sessions** and unlimited answer context (`--answer-ctx-chars 0`). All 3 systems share ONE category-blind answer prompt, identical `deepseek-flash` (non-thinking) answering/judging, and official judging rubrics. HaroMemory v0.4 runs single-pass dual-stream (`Episodic` + `Profile`) ingestion, VRAM-pinned append-only `BlockKind::Profile` prefix scanning (`ProfileScanPolicy::Auto`, 0% RPM tax on factual queries), Zero-LLM SQL Subject-Profile Join, non-subject cross-stream conflict resolution, Pass-2 Hub-Intersection, and Turn-1 coherent sibling expansion.
 
 ```bash
 # Download official datasets (Hugging Face / upstream)
@@ -159,14 +159,14 @@ uv run --with sentence-transformers --with fastapi --with uvicorn \
 
 # Run LongMemEval-S evaluation (60 stratified questions across all 6 official types)
 HARO_API_KEY="your-api-key" cargo run --release -p haro-mem-bench --bin haro_eval -- \
-  --base-url https://api.example.com/v1 --model deepseek-flash --judge-thinking \
-  --embed-url http://127.0.0.1:8098/v1 --embed-model BAAI/bge-small-en-v1.5 --concurrency 16 \
+  --base-url https://api.example.com/v1 --model deepseek-flash \
+  --embed-url http://127.0.0.1:8098/v1 --embed-model BAAI/bge-small-en-v1.5 --concurrency 8 \
   longmemeval --file data/longmemeval/longmemeval_s_cleaned.json --per-category 10
 
 # Run LoCoMo evaluation (all 10 conversations, 310 stratified QA)
 HARO_API_KEY="your-api-key" cargo run --release -p haro-mem-bench --bin haro_eval -- \
-  --base-url https://api.example.com/v1 --model deepseek-flash --judge-thinking \
-  --embed-url http://127.0.0.1:8098/v1 --embed-model BAAI/bge-small-en-v1.5 --concurrency 16 \
+  --base-url https://api.example.com/v1 --model deepseek-flash \
+  --embed-url http://127.0.0.1:8098/v1 --embed-model BAAI/bge-small-en-v1.5 --concurrency 8 \
   locomo --file data/locomo/locomo10.json --convs 10 --per-category 8
 ```
 
@@ -214,11 +214,12 @@ haro remember \
 echo '[{"role":"user","content":"I graduated with a Business Administration degree and adopted a golden retriever named Milo."}]' | \
   haro remember --session-time "2026-12-17 16:00" --source-id "session_42" --max-memories 8
 
-# 2c. Direct zero-LLM structured write (~1 ms)
+# 2c. Direct zero-LLM structured write (~1 ms, supports --kind episodic|profile & --subject)
 haro remember-structured \
-  --detail "PgBouncer transaction pooling fixed Postgres pool exhaustion." \
-  --summary "Fixed Postgres pool exhaustion with PgBouncer." \
-  --keywords "PostgreSQL,PgBouncer,pooling"
+  --kind profile --subject user \
+  --detail "User prefers concise safe Rust with zero unsafe and SQLite WAL mode." \
+  --summary "Prefers safe concise Rust and SQLite WAL." \
+  --keywords "Rust,SQLite,WAL,preferences"
 
 # 3. Recall relevant memories with full KV Cache telemetry
 haro recall "How did we fix peak-hour database connection pool exhaustion?"

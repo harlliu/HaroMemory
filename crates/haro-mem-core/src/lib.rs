@@ -11,12 +11,13 @@ pub mod tokenizer;
 pub mod types;
 
 pub use backend::{CompletionRequest, CompletionResponse, LlmBackend, TokenUsage};
-pub use config::{HaroConfig, TraversalMode};
+pub use config::{HaroConfig, ProfileScanPolicy, TraversalMode};
 pub use engine::HaroEngine;
 pub use error::{HaroError, Result};
 pub use types::{
-    BlockKind, BlockMetadata, BlockStatus, CompactionReport, EngineStats, FallbackReason,
-    KeywordEntry, MemoryRecord, MemoryStatus, RecallResponse, RecallRoute, RecallTrace,
-    RecalledMemory, RememberRequest, RememberResponse, ReturnedGranularity, SessionTurn,
-    StorageTier, StoredMemory, SyncReport,
+    canonicalize_subject, normalize_subject, BlockKind, BlockMetadata, BlockStatus,
+    BlockTokenLimits, CompactionReport, EngineStats, FallbackReason, KeywordEntry, MemoryKind,
+    MemoryRecord, MemoryStatus, PreparedMemory, QueryIntent, RecallResponse, RecallRoute,
+    RecallTrace, RecalledMemory, RememberRequest, RememberResponse, ReturnedGranularity,
+    SessionTurn, StorageTier, StoredMemory, SyncReport,
 };

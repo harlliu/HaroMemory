@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{HaroError, Result};
 use crate::storage::{expand_user_path, MemoryStore};
-use crate::types::{MemoryRecord, MemoryStatus, SyncReport};
+use crate::types::{BlockTokenLimits, MemoryKind, MemoryRecord, MemoryStatus, SyncReport};
 
 const DEFAULT_MAX_SEGMENT_BYTES: u64 = 4 * 1024 * 1024; // 4 MiB per append-only segment
 
@@ -159,6 +159,10 @@ pub enum SyncOp {
         uuid: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         domain_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        memory_kind: Option<MemoryKind>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subject: Option<String>,
         detail_content: String,
         summary_content: String,
         keywords: Vec<String>,
@@ -234,6 +238,12 @@ impl OpLogSync {
             namespace: rec.namespace.clone(),
             uuid: rec.uuid.clone(),
             domain_id: domain_id.map(|s| s.to_string()),
+            memory_kind: if rec.memory_kind == MemoryKind::Profile {
+                Some(MemoryKind::Profile)
+            } else {
+                None
+            },
+            subject: rec.subject.clone(),
             detail_content: rec.detail_content.clone(),
             summary_content: rec.summary_content.clone(),
             keywords: rec.keywords.clone(),
@@ -352,8 +362,7 @@ impl OpLogSync {
         store: &MemoryStore,
         namespace: &str,
         model_version: &str,
-        keyword_block_token_limit: usize,
-        summary_block_token_limit: usize,
+        limits: BlockTokenLimits,
         export_unexported: bool,
     ) -> Result<SyncReport> {
         let _sync_guard = self.sync_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -451,6 +460,8 @@ impl OpLogSync {
                         namespace: op_ns,
                         uuid,
                         domain_id,
+                        memory_kind,
+                        subject,
                         detail_content,
                         summary_content,
                         keywords,
@@ -466,14 +477,15 @@ impl OpLogSync {
                             model_version,
                             &uuid,
                             domain_id.as_deref(),
+                            memory_kind.unwrap_or(MemoryKind::Episodic),
+                            subject.as_deref(),
                             &detail_content,
                             &summary_content,
                             &keywords,
                             source_id.as_deref(),
                             event_time.as_deref(),
                             Some(ts),
-                            keyword_block_token_limit,
-                            summary_block_token_limit,
+                            limits,
                         )?;
                         if applied {
                             report.applied_inserts += 1;
@@ -707,6 +719,8 @@ mod tests {
             namespace: "default".into(),
             uuid: ins2_uuid.clone(),
             domain_id: None,
+            memory_kind: None,
+            subject: None,
             detail_content: "Arrived after cloud sync finished flushing.".into(),
             summary_content: "Partial line resume.".into(),
             keywords: vec!["CloudSync".into()],
@@ -741,6 +755,8 @@ mod tests {
             namespace: "default".into(),
             uuid: target_uuid,
             domain_id: None,
+            memory_kind: None,
+            subject: None,
             detail_content: "Deleted before arrival.".into(),
             summary_content: "Deleted.".into(),
             keywords: vec!["GhostKeyword".into()],
@@ -788,6 +804,8 @@ mod tests {
             namespace: "default".into(),
             uuid: generate_uuid_v7(),
             domain_id: None,
+            memory_kind: None,
+            subject: None,
             detail_content: "Personal note from remote.".into(),
             summary_content: "Personal note.".into(),
             keywords: vec!["personal".into()],
@@ -801,6 +819,8 @@ mod tests {
             namespace: "work".into(),
             uuid: generate_uuid_v7(),
             domain_id: None,
+            memory_kind: None,
+            subject: None,
             detail_content: "Work note from remote.".into(),
             summary_content: "Work note.".into(),
             keywords: vec!["work".into()],
@@ -845,6 +865,102 @@ mod tests {
         .unwrap();
         assert_eq!(eng_work.stats().unwrap().active_memories, 1);
         assert_eq!(eng_work.get_memory(2).unwrap().created_at, 1_700_000_222);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn profile_memory_syncs_with_kind_and_subject_and_legacy_oplog_defaults_to_episodic() {
+        let root = temp_dir("profile_sync");
+        let sync_dir = root.join("oplog");
+        let db_a = root.join("a.db");
+        let db_b = root.join("b.db");
+        let mock: Arc<dyn LlmBackend> = Arc::new(NoopBackend);
+
+        let cfg_a = HaroConfig {
+            sync_dir: Some(sync_dir.to_string_lossy().to_string()),
+            device_id: Some("dev-a".to_string()),
+            ..Default::default()
+        };
+        let cfg_b = HaroConfig {
+            sync_dir: Some(sync_dir.to_string_lossy().to_string()),
+            device_id: Some("dev-b".to_string()),
+            ..Default::default()
+        };
+
+        let eng_a = HaroEngine::open(&db_a, cfg_a, mock.clone(), mock.clone()).unwrap();
+        // Device A writes a Profile with first-person alias "me" -> canonicalized to "user"
+        let p_user = eng_a
+            .remember_structured_typed(
+                MemoryKind::Profile,
+                Some("me"),
+                "User prefers concise Rust code without unsafe.",
+                "Prefers concise safe Rust.",
+                &["Rust".into(), "unsafe".into()],
+                Some("sess_a"),
+                Some("2026-12-19"),
+            )
+            .unwrap();
+        assert_eq!(p_user.memory.memory_kind, MemoryKind::Profile);
+        assert_eq!(p_user.memory.subject.as_deref(), Some("user"));
+
+        // Also write a raw legacy v0.3 JSONL op (no memory_kind / subject keys) AND a raw unnormalized
+        // remote profile op (`memory_kind: "profile"`, `subject: "我"`) to exercise apply_remote_insert normalization!
+        let legacy_dir = sync_dir.join("dev-legacy");
+        fs::create_dir_all(&legacy_dir).unwrap();
+        let legacy_json = serde_json::json!({
+            "op": "insert",
+            "op_id": generate_uuid_v7(),
+            "device_id": "dev-legacy",
+            "ts": 1_750_000_000,
+            "namespace": "default",
+            "uuid": generate_uuid_v7(),
+            "detail_content": "Legacy v0.3 episodic record.",
+            "summary_content": "Legacy episodic record.",
+            "keywords": ["legacy"]
+        });
+        let raw_profile_json = serde_json::json!({
+            "op": "insert",
+            "op_id": generate_uuid_v7(),
+            "device_id": "dev-legacy",
+            "ts": 1_750_000_001,
+            "namespace": "default",
+            "uuid": generate_uuid_v7(),
+            "memory_kind": "profile",
+            "subject": "我",
+            "detail_content": "Remote unnormalized CJK first-person profile.",
+            "summary_content": "Remote unnormalized profile.",
+            "keywords": ["remote_prof"]
+        });
+        fs::write(
+            legacy_dir.join("ops-000001.jsonl"),
+            format!("{legacy_json}\n{raw_profile_json}\n"),
+        )
+        .unwrap();
+
+        // Device B pulls Device A's Profile op, the raw unnormalized remote Profile op, AND the legacy v0.3 op
+        let eng_b = HaroEngine::open(&db_b, cfg_b, mock.clone(), mock.clone()).unwrap();
+        let st_b = eng_b.stats().unwrap();
+        assert_eq!(st_b.active_memories, 3);
+        assert_eq!(st_b.profile_memories, 2);
+        assert_eq!(st_b.profile_blocks_active, 1);
+        assert_eq!(st_b.summary_blocks_active, 1);
+
+        let all_b = eng_b.list_memories(10, 0).unwrap();
+        let synced_profs: Vec<_> = all_b
+            .iter()
+            .filter(|m| m.memory_kind == MemoryKind::Profile)
+            .collect();
+        assert_eq!(synced_profs.len(), 2);
+        assert!(
+            synced_profs.iter().all(|m| m.subject.as_deref() == Some("user")),
+            "apply_remote_insert must canonicalize raw remote alias `我` to `user`"
+        );
+        let synced_leg = all_b
+            .iter()
+            .find(|m| m.memory_kind == MemoryKind::Episodic)
+            .expect("legacy op must default to Episodic");
+        assert_eq!(synced_leg.subject, None);
 
         let _ = fs::remove_dir_all(&root);
     }
