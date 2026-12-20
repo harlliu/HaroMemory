@@ -5,8 +5,8 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProfileScanPolicy {
-    /// Post-Step-1 intent-gated: runs Channel B alongside Step 2A on `Personalization | Inferential`,
-    /// 0 extra calls on `Factual | Aggregation` (with pre-fallback safety net when Channel A yields 0 hits).
+    /// Post-Step-1 intent-gated: runs Channel B alongside Step 2A on `Personalization | Inferential | Aggregation`,
+    /// 0 extra calls on `Factual` (with pre-fallback safety net when Channel A yields 0 hits).
     #[default]
     Auto,
     /// Always run Channel B on Pass 1 (post-filtered by Step-1 intent to protect abstention).
@@ -53,6 +53,18 @@ fn default_profile_block_token_limit() -> usize {
 }
 
 fn default_max_profile_blocks_per_recall() -> usize {
+    3
+}
+
+fn default_max_aggregation_sweep_blocks() -> usize {
+    8
+}
+
+fn default_aggregation_min_confidence() -> f32 {
+    0.55
+}
+
+fn default_max_forget_per_call() -> usize {
     3
 }
 
@@ -106,6 +118,16 @@ pub struct HaroConfig {
     #[serde(default = "default_max_profile_blocks_per_recall")]
     pub max_profile_blocks_per_recall: usize,
 
+    /// Max number of uncovered `BlockKind::Summary` blocks scanned by Channel C on `QueryIntent::Aggregation`
+    /// Pass 1 (default `8`; `0` disables supplemental Channel C while preserving Phase 5 fallback).
+    #[serde(default = "default_max_aggregation_sweep_blocks")]
+    pub max_aggregation_sweep_blocks: usize,
+
+    /// Minimum relevance confidence for Channel C supplemental `Aggregation` summary sweeps (default `0.55`,
+    /// clamped to `0.0..=1.0`, non-finite sanitized to `0.55`; effective floor is `max(min_relevance_confidence)`).
+    #[serde(default = "default_aggregation_min_confidence")]
+    pub aggregation_min_confidence: f32,
+
     /// Sliding window size (number of recent queries) used to compute block hit rate H(Bi).
     pub hit_rate_window_queries: usize,
 
@@ -131,8 +153,19 @@ pub struct HaroConfig {
     pub fallback_mode: TraversalMode,
 
     /// Automatically detect and supersede conflicting/outdated memories via LSM tombstoning
-    /// during `remember()` whenever >=2 keywords overlap with existing active memories.
+    /// during `remember()` whenever overlapping or semantically related active memories exist.
     pub enable_conflict_resolution: bool,
+
+    /// Run KV-cached semantic keyword-pool recall (`comparison_backend`, sharing the exact
+    /// global keyword prefix cache with `recall()`) during `remember()` to catch cross-lingual
+    /// and synonym conflicts/merges/forgets beyond literal `>=2` keyword overlap. Default `true`.
+    #[serde(default = "default_true")]
+    pub enable_write_semantic_recall: bool,
+
+    /// Maximum number of autonomous erasure mutations (`FORGET` + `REDACT`) allowed in a single
+    /// `remember()` call (default `3`; fail-closed when exceeded; `0` disables autonomous erasure).
+    #[serde(default = "default_max_forget_per_call")]
+    pub max_forget_per_call: usize,
 
     /// Enable optional 1-hop iterative follow-up recall when initial recalled memories are
     /// insufficient for multi-hop reasoning or cross-session aggregation queries.
@@ -176,6 +209,8 @@ impl Default for HaroConfig {
             profile_scan_policy: ProfileScanPolicy::Auto,
             parallel_profile_scan: false,
             max_profile_blocks_per_recall: default_max_profile_blocks_per_recall(),
+            max_aggregation_sweep_blocks: default_max_aggregation_sweep_blocks(),
+            aggregation_min_confidence: default_aggregation_min_confidence(),
             hit_rate_window_queries: 100,
             active_block_cold_start_boost: 0.25,
             keyword_compaction_threshold: 0.15,
@@ -185,6 +220,8 @@ impl Default for HaroConfig {
             keywords_per_memory: (3, 8),
             fallback_mode: TraversalMode::FullRecall { timeout_ms: None },
             enable_conflict_resolution: true,
+            enable_write_semantic_recall: true,
+            max_forget_per_call: default_max_forget_per_call(),
             enable_multihop_recall: true,
             expand_session_siblings: true,
             max_output_tokens: default_max_output_tokens(),

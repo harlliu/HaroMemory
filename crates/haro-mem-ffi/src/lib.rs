@@ -291,17 +291,28 @@ impl HaroMemory {
         source_id: Option<String>,
         max_memories: Option<u32>,
     ) -> Result<Vec<i64>, FfiHaroError> {
+        if turns.len() > 200 {
+            return Err(FfiHaroError::Config {
+                message: "turns exceeds max limit of 200".to_string(),
+            });
+        }
+        let cleaned_turns: Vec<SessionTurn> = turns
+            .into_iter()
+            .filter(|t| !t.content.trim().is_empty())
+            .map(|t| SessionTurn {
+                role: if t.role.trim().is_empty() {
+                    "user".to_string()
+                } else {
+                    t.role
+                },
+                content: t.content,
+            })
+            .collect();
         let req = RememberRequest {
-            turns: turns
-                .into_iter()
-                .map(|t| SessionTurn {
-                    role: t.role,
-                    content: t.content,
-                })
-                .collect(),
+            turns: cleaned_turns,
             session_time,
             source_id,
-            max_memories: max_memories.map(|n| n as usize),
+            max_memories: max_memories.map(|n| (n as usize).clamp(1, 64)),
         };
         let resp = futures_executor::block_on(self.engine.remember(&req))?;
         Ok(resp.memories.into_iter().map(|m| m.memory.id).collect())
@@ -315,10 +326,26 @@ impl HaroMemory {
         source_id: Option<String>,
         event_time: Option<String>,
     ) -> Result<i64, FfiHaroError> {
+        if detail.trim().is_empty() || summary.trim().is_empty() {
+            return Err(FfiHaroError::Config {
+                message: "detail and summary must be non-empty".to_string(),
+            });
+        }
+        let clean_kws: Vec<String> = keywords
+            .into_iter()
+            .map(|k| k.trim().to_string())
+            .filter(|k| !k.is_empty())
+            .take(32)
+            .collect();
+        if clean_kws.is_empty() {
+            return Err(FfiHaroError::Config {
+                message: "keywords must contain at least one non-empty keyword".to_string(),
+            });
+        }
         let resp = self.engine.remember_structured_with_meta(
             &detail,
             &summary,
-            &keywords,
+            &clean_kws,
             source_id.as_deref(),
             event_time.as_deref(),
         )?;
@@ -334,12 +361,28 @@ impl HaroMemory {
         source_id: Option<String>,
         event_time: Option<String>,
     ) -> Result<i64, FfiHaroError> {
+        if detail.trim().is_empty() || summary.trim().is_empty() {
+            return Err(FfiHaroError::Config {
+                message: "detail and summary must be non-empty".to_string(),
+            });
+        }
+        let clean_kws: Vec<String> = keywords
+            .into_iter()
+            .map(|k| k.trim().to_string())
+            .filter(|k| !k.is_empty())
+            .take(32)
+            .collect();
+        if clean_kws.is_empty() {
+            return Err(FfiHaroError::Config {
+                message: "keywords must contain at least one non-empty keyword".to_string(),
+            });
+        }
         let resp = self.engine.remember_structured_typed(
             MemoryKind::Profile,
             subject.as_deref(),
             &detail,
             &summary,
-            &keywords,
+            &clean_kws,
             source_id.as_deref(),
             event_time.as_deref(),
         )?;
@@ -347,7 +390,13 @@ impl HaroMemory {
     }
 
     pub fn recall(&self, query_text: String) -> Result<FfiRecallOutput, FfiHaroError> {
-        let resp = futures_executor::block_on(self.engine.recall(&query_text))?;
+        let trimmed = query_text.trim();
+        if trimmed.is_empty() {
+            return Err(FfiHaroError::Config {
+                message: "query_text must not be empty".to_string(),
+            });
+        }
+        let resp = futures_executor::block_on(self.engine.recall(trimmed))?;
         let memories = resp
             .memories
             .into_iter()

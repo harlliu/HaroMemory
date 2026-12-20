@@ -31,7 +31,7 @@ pub struct OpenAiCompatBackend {
 impl fmt::Debug for OpenAiCompatBackend {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("OpenAiCompatBackend")
-            .field("base_url", &self.base_url)
+            .field("base_url", &crate::config::redact_url_for_log(&self.base_url))
             .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
             .field("model", &self.model)
             .field("disable_thinking", &self.disable_thinking)
@@ -109,8 +109,20 @@ fn build_http_client(timeout: Duration) -> reqwest::Client {
     reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(15))
         .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .expect("reqwest client")
+}
+
+async fn read_bounded_response_text(mut resp: reqwest::Response, max_bytes: usize) -> std::result::Result<String, String> {
+    let mut buf: Vec<u8> = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| format!("http body read error: {}", e.without_url()))? {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(format!("http response body exceeded {max_bytes} byte limit"));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    String::from_utf8(buf).map_err(|e| format!("http response invalid UTF-8: {e}"))
 }
 
 impl OpenAiCompatBackend {
@@ -217,12 +229,13 @@ impl LlmBackend for OpenAiCompatBackend {
 
             match builder.send().await {
                 Ok(resp) => {
+                    const MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
                     let status = resp.status();
                     let retry_after = parse_retry_after_ms(resp.headers());
-                    let raw_text = match resp.text().await {
+                    let raw_text = match read_bounded_response_text(resp, MAX_HTTP_BODY_BYTES).await {
                         Ok(t) => t,
-                        Err(e) => {
-                            last_err = Some(HaroError::Backend(format!("http body read error: {e}")));
+                        Err(err_msg) => {
+                            last_err = Some(HaroError::Backend(err_msg));
                             if transient_attempts + 1 >= 5 {
                                 break;
                             }
@@ -310,11 +323,17 @@ impl LlmBackend for OpenAiCompatBackend {
                         transient_attempts += 1;
                         continue;
                     } else {
-                        return Err(HaroError::Backend(format!("HTTP {status}: {raw_text}")));
+                        return Err(HaroError::Backend(format!(
+                            "HTTP {status}: {}",
+                            raw_text.chars().take(240).collect::<String>()
+                        )));
                     }
                 }
                 Err(e) => {
-                    last_err = Some(HaroError::Backend(format!("http transport error: {e}")));
+                    last_err = Some(HaroError::Backend(format!(
+                        "http transport error: {}",
+                        e.without_url()
+                    )));
                     if transient_attempts + 1 >= 5 {
                         break;
                     }

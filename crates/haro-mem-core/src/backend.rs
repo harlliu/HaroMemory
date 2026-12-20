@@ -77,10 +77,16 @@ fn try_parse_direct_or_fenced_json_object(s: &str) -> Option<Value> {
 
 /// Find the first valid balanced JSON object in `s` that starts strictly before `pos` and spans past `pos`.
 fn find_json_object_spanning(s: &str, pos: usize) -> Option<Value> {
+    const MAX_SCAN_ATTEMPTS: usize = 64;
     let bytes = s.as_bytes();
     let limit = pos.min(bytes.len());
+    let mut attempts = 0usize;
     for idx in 0..limit {
         if bytes[idx] == b'{' {
+            attempts += 1;
+            if attempts > MAX_SCAN_ATTEMPTS {
+                break;
+            }
             let mut depth = 0usize;
             let mut in_str = false;
             let mut escape = false;
@@ -135,11 +141,17 @@ fn try_parse_json_object(trimmed: &str) -> Option<Value> {
             }
         }
     }
-    // Balanced `{ ... }` scan (handles `{x}` prose before/after the JSON)
+    // Balanced `{ ... }` scan (handles `{x}` prose before/after the JSON, bounded against O(N²) DoS)
+    const MAX_SCAN_ATTEMPTS: usize = 64;
     let bytes = trimmed.as_bytes();
     let mut idx = 0usize;
+    let mut attempts = 0usize;
     while idx < bytes.len() {
         if bytes[idx] == b'{' {
+            attempts += 1;
+            if attempts > MAX_SCAN_ATTEMPTS {
+                break;
+            }
             let mut depth = 0usize;
             let mut in_str = false;
             let mut escape = false;
@@ -187,10 +199,16 @@ pub fn extract_json_object(raw: &str) -> Result<Value> {
         return Ok(v);
     }
 
-    // 1. Remove paired `<think>...</think>` blocks (searching for the matching close tag after `s`),
+    // 1. Remove paired `<think>...</think>` blocks (bounded iterations against adversarial repetition),
     //    stopping if the remaining text is already valid JSON or `<think>` lies inside a valid JSON object.
+    const MAX_THINK_ITERS: usize = 32;
     let mut cleaned = raw.to_string();
+    let mut think_iters = 0usize;
     while let Some(s) = cleaned.find("<think>") {
+        think_iters += 1;
+        if think_iters > MAX_THINK_ITERS {
+            break;
+        }
         if let Some(v) = try_parse_direct_or_fenced_json_object(&cleaned) {
             return Ok(v);
         }
@@ -212,7 +230,7 @@ pub fn extract_json_object(raw: &str) -> Result<Value> {
     //     First scan left-to-right for a strict direct/fenced JSON object so the real prefilled `</think>`
     //     wins over any literal `</think>` inside JSON string values.
     if !cleaned.contains("<think>") {
-        for (pos, _) in cleaned.match_indices("</think>") {
+        for (pos, _) in cleaned.match_indices("</think>").take(MAX_THINK_ITERS) {
             let after_close = cleaned[pos + "</think>".len()..].trim();
             if let Some(v) = try_parse_direct_or_fenced_json_object(after_close) {
                 return Ok(v);

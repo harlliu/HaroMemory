@@ -82,6 +82,16 @@ pub fn generate_uuid_v7() -> String {
     format_uuid_bytes(&b)
 }
 
+/// Deterministic 64-bit FNV-1a hash helper (zero external dependencies).
+pub(crate) fn fnv1a_64_bytes(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &byte in bytes {
+        h ^= byte as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01B3);
+    }
+    h
+}
+
 /// Deterministic 128-bit UUID (v5-formatted) used ONLY when migrating pre-sync databases so
 /// identical copies of an existing SQLite DB on two devices receive identical UUIDs and never duplicate.
 pub fn deterministic_legacy_uuid(namespace: &str, created_at: i64, detail_content: &str) -> String {
@@ -287,11 +297,31 @@ impl OpLogSync {
         fs::create_dir_all(&dev_dir).map_err(|e| {
             HaroError::Config(format!("failed to ensure sync dir {}: {e}", dev_dir.display()))
         })?;
+        // Refuse symlinked device directory or segment file to prevent arbitrary file append.
+        if fs::symlink_metadata(&dev_dir)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            return Err(HaroError::Config(format!(
+                "refusing symlinked sync directory: {}",
+                dev_dir.display()
+            )));
+        }
 
         let seg_path = self.select_active_segment(&dev_dir)?;
+        if fs::symlink_metadata(&seg_path)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            return Err(HaroError::Config(format!(
+                "refusing symlinked oplog segment: {}",
+                seg_path.display()
+            )));
+        }
         let mut line = serde_json::to_string(op)?;
         line.push('\n');
 
+        let existed = seg_path.exists();
         let mut file = OpenOptions::new()
             .create(true)
             .append(true)
@@ -302,6 +332,11 @@ impl OpLogSync {
                     seg_path.display()
                 ))
             })?;
+        #[cfg(unix)]
+        if !existed {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&seg_path, std::fs::Permissions::from_mode(0o600));
+        }
         file.write_all(line.as_bytes()).map_err(|e| {
             HaroError::Config(format!(
                 "failed to append oplog {}: {e}",
@@ -368,26 +403,39 @@ impl OpLogSync {
         let _sync_guard = self.sync_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut report = SyncReport::default();
 
-        // Step 1: Pull all unread ops across every `<sync_dir>/<device>/*.jsonl`
+        // Step 1: Pull all unread ops across every `<sync_dir>/<device>/*.jsonl` (strictly rejecting symlinks)
+        const MAX_SYNC_READ_BYTES_PER_FILE: u64 = 16 * 1024 * 1024;
+        const MAX_SYNC_LINE_BYTES: usize = 256 * 1024;
+        const MAX_REMOTE_DETAIL_BYTES: usize = 64 * 1024;
+        const MAX_REMOTE_SUMMARY_BYTES: usize = 4 * 1024;
+        const MAX_REMOTE_KEYWORDS: usize = 32;
+        const MAX_REMOTE_KW_CHARS: usize = 128;
+
         let mut op_files: Vec<(String, PathBuf)> = Vec::new();
         if let Ok(dev_entries) = fs::read_dir(&self.sync_dir) {
             for dev_entry in dev_entries.flatten() {
-                let dev_path = dev_entry.path();
-                if !dev_path.is_dir() {
+                let Ok(dev_ft) = dev_entry.file_type() else {
+                    continue;
+                };
+                if dev_ft.is_symlink() || !dev_ft.is_dir() {
                     continue;
                 }
+                let dev_path = dev_entry.path();
                 let Some(dev_name) = dev_entry.file_name().to_str().map(|s| s.to_string()) else {
                     continue;
                 };
-                if dev_name.starts_with('.') {
+                if dev_name.starts_with('.') || sanitize_device_id(&dev_name) != dev_name {
                     continue;
                 }
                 if let Ok(files) = fs::read_dir(&dev_path) {
                     for f in files.flatten() {
-                        let fpath = f.path();
-                        if !fpath.is_file() {
+                        let Ok(f_ft) = f.file_type() else {
+                            continue;
+                        };
+                        if f_ft.is_symlink() || !f_ft.is_file() {
                             continue;
                         }
+                        let fpath = f.path();
                         let Some(fname) = f.file_name().to_str().map(|s| s.to_string()) else {
                             continue;
                         };
@@ -404,9 +452,12 @@ impl OpLogSync {
         op_files.sort_by(|a, b| a.0.cmp(&b.0));
 
         for (rel_path, full_path) in op_files {
-            let Ok(meta) = fs::metadata(&full_path) else {
+            let Ok(meta) = fs::symlink_metadata(&full_path) else {
                 continue;
             };
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                continue;
+            }
             let file_len = meta.len();
             let cursor_key = format!("{namespace}::{rel_path}");
             let mut cursor = store.get_sync_cursor(&cursor_key)?;
@@ -426,8 +477,12 @@ impl OpLogSync {
             if f.seek(SeekFrom::Start(cursor)).is_err() {
                 continue;
             }
+            // Bounded read prevents OOM DoS from corrupted or oversized sync segments.
             let mut buf = Vec::new();
-            if f.read_to_end(&mut buf).is_err() {
+            if f.take(MAX_SYNC_READ_BYTES_PER_FILE)
+                .read_to_end(&mut buf)
+                .is_err()
+            {
                 continue;
             }
 
@@ -440,7 +495,7 @@ impl OpLogSync {
             let new_cursor = cursor + complete.len() as u64;
 
             for raw_line in complete.split(|&b| b == b'\n') {
-                if raw_line.is_empty() {
+                if raw_line.is_empty() || raw_line.len() > MAX_SYNC_LINE_BYTES {
                     continue;
                 }
                 let Ok(line_str) = std::str::from_utf8(raw_line) else {
@@ -469,9 +524,21 @@ impl OpLogSync {
                         event_time,
                         ..
                     } => {
-                        if op_ns != namespace || uuid.trim().is_empty() {
+                        if op_ns != namespace
+                            || uuid.trim().is_empty()
+                            || detail_content.trim().is_empty()
+                            || summary_content.trim().is_empty()
+                            || detail_content.len() > MAX_REMOTE_DETAIL_BYTES
+                            || summary_content.len() > MAX_REMOTE_SUMMARY_BYTES
+                        {
                             continue;
                         }
+                        let clean_kws: Vec<String> = keywords
+                            .into_iter()
+                            .map(|k| k.trim().to_string())
+                            .filter(|k| !k.is_empty() && k.chars().count() <= MAX_REMOTE_KW_CHARS)
+                            .take(MAX_REMOTE_KEYWORDS)
+                            .collect();
                         let applied = store.apply_remote_insert(
                             &op_ns,
                             model_version,
@@ -481,7 +548,7 @@ impl OpLogSync {
                             subject.as_deref(),
                             &detail_content,
                             &summary_content,
-                            &keywords,
+                            &clean_kws,
                             source_id.as_deref(),
                             event_time.as_deref(),
                             Some(ts),

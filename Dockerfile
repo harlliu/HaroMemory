@@ -25,8 +25,8 @@ RUN apt-get update \
     && mkdir -p /data \
     && chown -R haro:haro /data
 
-COPY --from=builder /src/target/release/haro-mcp /usr/local/bin/haro-mcp
-COPY --from=builder /src/target/release/haro /usr/local/bin/haro
+COPY --from=builder --chmod=0555 /src/target/release/haro-mcp /usr/local/bin/haro-mcp
+COPY --from=builder --chmod=0555 /src/target/release/haro /usr/local/bin/haro
 
 USER haro
 WORKDIR /data

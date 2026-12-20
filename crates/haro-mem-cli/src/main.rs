@@ -120,6 +120,18 @@ enum Commands {
     Forget {
         id: i64,
     },
+    /// List active long-term memories in reverse chronological order (newest first)
+    List {
+        /// Maximum number of memories to display (1..=500, default: 20)
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        /// Number of newest memories to skip for pagination (default: 0)
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
+        /// Print full JSON output
+        #[arg(long)]
+        json: bool,
+    },
     /// Run idle-time compaction for dead keywords & dirty sealed summary blocks
     Compact,
     /// Show memory store and block statistics
@@ -143,6 +155,7 @@ async fn main() -> Result<()> {
         namespace: cli.namespace,
         fallback_mode: cli.fallback_mode,
         disable_thinking: cli.disable_thinking,
+        expose_admin_tools: None,
         sync_dir: cli.sync_dir,
         device_id: cli.device_id,
     })?;
@@ -222,16 +235,40 @@ async fn main() -> Result<()> {
                 max_memories,
             };
             let res = engine.remember(&req).await?;
-            println!(
-                "Extracted & stored {} atomic memories ({} new KWs) in {} ms",
-                res.extracted_count, res.total_new_keywords, res.latency_ms
-            );
+            if res.extracted_count == 0
+                && (!res.forgotten_ids.is_empty() || !res.superseded_ids.is_empty())
+            {
+                println!(
+                    "Processed memory maintenance in {} ms (superseded={:?}, forgotten={:?}, skipped_duplicates={})",
+                    res.latency_ms,
+                    res.superseded_ids,
+                    res.forgotten_ids,
+                    res.skipped_duplicates
+                );
+            } else {
+                println!(
+                    "Extracted & stored {} atomic memories ({} new KWs) in {} ms (superseded={:?}, forgotten={:?}, skipped_duplicates={})",
+                    res.extracted_count,
+                    res.total_new_keywords,
+                    res.latency_ms,
+                    res.superseded_ids,
+                    res.forgotten_ids,
+                    res.skipped_duplicates
+                );
+            }
             for item in &res.memories {
                 println!(
-                    "  [#{id}] {summary} | KWs: {kws:?}",
+                    "  [#{id} | {kind}] {summary} | KWs: {kws:?}",
                     id = item.memory.id,
+                    kind = item.memory.memory_kind.as_str(),
                     summary = item.memory.summary_content,
                     kws = item.memory.keywords
+                );
+            }
+            if !res.blocked_forget_ids.is_empty() {
+                eprintln!(
+                    "WARNING: Blocked forget/redact on memory IDs {:?} due to safety guardrails (blast-radius cap or conflicting targets). Narrow the request or run `haro forget <id>` manually.",
+                    res.blocked_forget_ids
                 );
             }
         }
@@ -347,6 +384,55 @@ async fn main() -> Result<()> {
             let ok = engine.forget(id)?;
             println!("Tombstoned memory #{}: {}", id, ok);
         }
+        Commands::List {
+            limit,
+            offset,
+            json,
+        } => {
+            if limit == 0 || limit > 500 {
+                anyhow::bail!("`--limit` must be between 1 and 500 (got {limit})");
+            }
+            let memories = engine.list_memories(limit, offset)?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "count": memories.len(),
+                        "limit": limit,
+                        "offset": offset,
+                        "memories": memories
+                    }))?
+                );
+            } else if memories.is_empty() {
+                println!("No active memories found (limit={limit}, offset={offset}).");
+            } else {
+                println!(
+                    "Active memories ({} shown, limit={}, offset={}):",
+                    memories.len(),
+                    limit,
+                    offset
+                );
+                for m in &memories {
+                    let subj = m
+                        .subject
+                        .as_deref()
+                        .map(|s| format!(" | subj={s}"))
+                        .unwrap_or_default();
+                    let et = m
+                        .event_time
+                        .as_deref()
+                        .map(|s| format!(" | event={s}"))
+                        .unwrap_or_default();
+                    println!(
+                        "  [#{id} | {kind}{subj}{et}] {summary} | KWs: {kws:?}",
+                        id = m.id,
+                        kind = m.memory_kind.as_str(),
+                        summary = m.summary_content,
+                        kws = m.keywords
+                    );
+                }
+            }
+        }
         Commands::Compact => {
             let rep = engine.compact()?;
             println!("{}", serde_json::to_string_pretty(&rep)?);
@@ -372,4 +458,42 @@ async fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_parses_list_subcommand_defaults_and_flags() {
+        let cli_def = Cli::try_parse_from(["haro", "list"]).unwrap();
+        match cli_def.command {
+            Commands::List {
+                limit,
+                offset,
+                json,
+            } => {
+                assert_eq!(limit, 20);
+                assert_eq!(offset, 0);
+                assert!(!json);
+            }
+            _ => panic!("expected Commands::List"),
+        }
+
+        let cli_custom =
+            Cli::try_parse_from(["haro", "list", "--limit", "50", "--offset", "10", "--json"])
+                .unwrap();
+        match cli_custom.command {
+            Commands::List {
+                limit,
+                offset,
+                json,
+            } => {
+                assert_eq!(limit, 50);
+                assert_eq!(offset, 10);
+                assert!(json);
+            }
+            _ => panic!("expected Commands::List"),
+        }
+    }
 }

@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Image version tag without leading v (e.g. 0.4.0)"
+        description: "Image version tag without leading v (e.g. 0.5.0)"
         required: true
-        default: "0.4.0"
+        default: "0.5.0"
       push_latest:
         description: "Also update the :latest tag (ignored for prerelease tags)"
         required: false

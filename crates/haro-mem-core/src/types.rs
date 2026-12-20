@@ -283,9 +283,16 @@ pub struct RememberResponse {
     pub memories: Vec<StoredMemory>,
     pub extracted_count: usize,
     pub total_new_keywords: usize,
-    /// Existing memory IDs automatically tombstoned (`superseded`) by conflict resolution.
+    /// Existing memory IDs automatically tombstoned (`superseded`) by conflict resolution or redaction.
     #[serde(default)]
     pub superseded_ids: Vec<i64>,
+    /// Existing memory IDs automatically tombstoned (`deleted`) by explicit forget resolution.
+    #[serde(default)]
+    pub forgotten_ids: Vec<i64>,
+    /// Existing memory IDs whose autonomous erasure was blocked by safety guardrails (e.g.
+    /// `max_forget_per_call` blast-radius cap or conflicting duplicate redactions).
+    #[serde(default)]
+    pub blocked_forget_ids: Vec<i64>,
     /// Number of exact duplicate candidates skipped during conflict resolution.
     #[serde(default)]
     pub skipped_duplicates: usize,
@@ -339,6 +346,16 @@ pub struct BlockMetadata {
     pub kv_model_version: String,
     pub kv_tier: StorageTier,
     pub recent_hit_rate: f32,
+}
+
+/// Deterministic append-only manifest entry for a sealed `BlockKind::Summary` block,
+/// used by the 10K+ scale KV-cached Sealed Block Manifest Router.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SealedBlockManifest {
+    pub block_id: i64,
+    pub min_date: Option<String>,
+    pub max_date: Option<String>,
+    pub top_keywords: Vec<String>,
 }
 
 /// Granularity chosen for returning a matched memory.
@@ -412,6 +429,9 @@ pub struct RecallTrace {
     pub multihop_triggered: bool,
     /// Optional follow-up query generated for the second recall hop.
     pub multihop_query: Option<String>,
+    /// True if Channel C supplemental/exhaustive aggregation sweep executed on Pass 1.
+    #[serde(default)]
+    pub aggregation_sweep_triggered: bool,
     pub latency_ms: u64,
 }
 
@@ -433,8 +453,10 @@ pub struct RecallResponse {
 
 impl RecallResponse {
     /// Format recalled memories cleanly for injection into a downstream LLM prompt:
-    /// renders compact `[User & Entity Profiles]` first followed by `[Relevant Memories]`
-    /// with session/date metadata (avoiding duplicate date stamps when already anchored).
+    /// renders compact `[User & Entity Profiles]` first (grouped by canonical subject ordered by
+    /// peak confidence DESC, chronologically sorted within each subject), followed by
+    /// `[Relevant Memories]` (co-locating same-session hits at their session's peak rank position
+    /// with `memory_id ASC` within each session), avoiding duplicate date stamps when already anchored.
     pub fn format_for_llm(&self) -> String {
         if self.memories.is_empty() {
             return String::new();
@@ -451,33 +473,121 @@ impl RecallResponse {
 
         let mut sections: Vec<String> = Vec::new();
         if !profiles.is_empty() {
-            let mut block = String::from("[User & Entity Profiles]\n");
+            // Group Profiles by canonical subject (ordered by each subject's peak confidence DESC),
+            // and sort dated entries chronologically within each subject so multi-date histories
+            // read cleanly without scrambling timelines.
+            let sanitize_conf = |c: f32| if c.is_finite() { c } else { f32::NEG_INFINITY };
+            let mut subj_groups: Vec<(String, f32, Vec<&RecalledMemory>)> = Vec::new();
             for m in profiles {
-                let subj = m
-                    .subject
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("user");
-                let mut hdr = format!("- [{subj}");
-                if let Some(ref ts) = m.event_time {
-                    let ts = ts.trim();
-                    if !ts.is_empty() && !m.content.contains(ts) {
-                        hdr.push_str(" | ");
-                        hdr.push_str(ts);
+                let subj_canon = canonicalize_subject(m.subject.as_deref().unwrap_or(""));
+                let subj_key = subj_canon.to_lowercase();
+                let conf = sanitize_conf(m.confidence);
+                if let Some(grp) = subj_groups.iter_mut().find(|(k, _, _)| *k == subj_key) {
+                    if conf > grp.1 {
+                        grp.1 = conf;
                     }
+                    grp.2.push(m);
+                } else {
+                    subj_groups.push((subj_key, conf, vec![m]));
                 }
-                hdr.push_str("] ");
-                block.push_str(&hdr);
-                block.push_str(m.content.trim());
-                block.push('\n');
+            }
+            subj_groups.sort_by(|a, b| b.1.total_cmp(&a.1));
+
+            let mut block = String::from("[User & Entity Profiles]\n");
+            for (_, _, mut group) in subj_groups {
+                group.sort_by(|a, b| {
+                    let ka = a
+                        .event_time
+                        .as_deref()
+                        .and_then(crate::calendar::parse_event_time_key);
+                    let kb = b
+                        .event_time
+                        .as_deref()
+                        .and_then(crate::calendar::parse_event_time_key);
+                    match (ka, kb) {
+                        (Some(ta), Some(tb)) => ta.cmp(&tb).then_with(|| a.memory_id.cmp(&b.memory_id)),
+                        (Some(_), None) => std::cmp::Ordering::Less,
+                        (None, Some(_)) => std::cmp::Ordering::Greater,
+                        (None, None) => sanitize_conf(b.confidence)
+                            .total_cmp(&sanitize_conf(a.confidence))
+                            .then_with(|| a.memory_id.cmp(&b.memory_id)),
+                    }
+                });
+                for m in group {
+                    let subj = canonicalize_subject(m.subject.as_deref().unwrap_or(""));
+                    let mut hdr = format!("- [{subj}");
+                    if let Some(ref ts) = m.event_time {
+                        let ts = ts.trim();
+                        if !ts.is_empty() && !m.content.contains(ts) {
+                            hdr.push_str(" | ");
+                            hdr.push_str(ts);
+                        }
+                    }
+                    hdr.push_str("] ");
+                    block.push_str(&hdr);
+                    let content_trim = m.content.trim();
+                    let sid_opt = m
+                        .source_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    if let Some(sid) = sid_opt {
+                        if let Some((first_line, rest)) = content_trim.split_once('\n') {
+                            let first_line = first_line.trim_end_matches('\r');
+                            block.push_str(first_line);
+                            block.push_str(" (Session ");
+                            block.push_str(sid);
+                            block.push_str(")\n");
+                            block.push_str(rest);
+                        } else {
+                            block.push_str(content_trim);
+                            block.push_str(" (Session ");
+                            block.push_str(sid);
+                            block.push(')');
+                        }
+                    } else {
+                        block.push_str(content_trim);
+                    }
+                    block.push('\n');
+                }
             }
             sections.push(block.trim_end().to_string());
         }
 
         if !episodic.is_empty() {
+            // Co-locate same-session Episodic memories at the rank position of that session's
+            // highest-confidence hit (preserving cross-session relevance rank order while ordering
+            // intra-session memories chronologically by `memory_id ASC`).
+            let mut session_groups: Vec<(Option<&str>, Vec<&RecalledMemory>)> = Vec::new();
+            for m in episodic {
+                let sid_opt = m
+                    .source_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if let Some(sid) = sid_opt {
+                    if let Some((_, grp)) = session_groups
+                        .iter_mut()
+                        .find(|(k, _)| *k == Some(sid))
+                    {
+                        grp.push(m);
+                        continue;
+                    }
+                    session_groups.push((Some(sid), vec![m]));
+                } else {
+                    session_groups.push((None, vec![m]));
+                }
+            }
+            let mut ordered_episodic: Vec<&RecalledMemory> = Vec::new();
+            for (sid_opt, mut grp) in session_groups {
+                if sid_opt.is_some() && grp.len() > 1 {
+                    grp.sort_by_key(|m| m.memory_id);
+                }
+                ordered_episodic.extend(grp);
+            }
+
             let mut block = String::from("[Relevant Memories]\n");
-            for (idx, m) in episodic.iter().enumerate() {
+            for (idx, m) in ordered_episodic.iter().enumerate() {
                 if idx > 0 {
                     block.push_str("\n---\n");
                 }
@@ -692,5 +802,113 @@ mod tests {
         });
         let rep: CompactionReport = serde_json::from_value(legacy_report).unwrap();
         assert_eq!(rep.compacted_profile_blocks, 0);
+    }
+
+    #[test]
+    fn format_for_llm_preserves_relevance_rank_order_within_sections() {
+        let mk_ep = |id: i64, sid: Option<&str>, ts: Option<&str>, conf: f32, txt: &str| {
+            RecalledMemory {
+                memory_id: id,
+                memory_kind: MemoryKind::Episodic,
+                subject: None,
+                granularity: ReturnedGranularity::Detail,
+                content: txt.into(),
+                summary: txt.into(),
+                detail: txt.into(),
+                confidence: conf,
+                keywords: vec![],
+                source_id: sid.map(str::to_string),
+                event_time: ts.map(str::to_string),
+            }
+        };
+
+        let resp = RecallResponse {
+            memories: vec![
+                mk_ep(30, Some("s_new"), Some("2023/06/10"), 0.95, "Primary answer."),
+                mk_ep(10, Some("s_old"), Some("2023/05/20"), 0.65, "Earlier sibling context."),
+            ],
+            trace: RecallTrace::default(),
+        };
+
+        let formatted = resp.format_for_llm();
+        let pos_primary = formatted.find("Primary answer.").unwrap();
+        let pos_sibling = formatted.find("Earlier sibling context.").unwrap();
+        assert!(
+            pos_primary < pos_sibling,
+            "high-confidence primary hit must remain ahead of earlier lower-confidence context"
+        );
+    }
+
+    #[test]
+    fn format_for_llm_groups_profiles_chronologically_and_colocates_same_session_episodics() {
+        let mk_prof = |id: i64, subj: &str, sid: &str, ts: &str, conf: f32, txt: &str| {
+            RecalledMemory {
+                memory_id: id,
+                memory_kind: MemoryKind::Profile,
+                subject: Some(subj.into()),
+                granularity: ReturnedGranularity::Detail,
+                content: txt.into(),
+                summary: txt.into(),
+                detail: txt.into(),
+                confidence: conf,
+                keywords: vec![],
+                source_id: Some(sid.into()),
+                event_time: Some(ts.into()),
+            }
+        };
+        let mk_ep = |id: i64, sid: &str, ts: &str, conf: f32, txt: &str| RecalledMemory {
+            memory_id: id,
+            memory_kind: MemoryKind::Episodic,
+            subject: None,
+            granularity: ReturnedGranularity::Detail,
+            content: txt.into(),
+            summary: txt.into(),
+            detail: txt.into(),
+            confidence: conf,
+            keywords: vec![],
+            source_id: Some(sid.into()),
+            event_time: Some(ts.into()),
+        };
+
+        let resp = RecallResponse {
+            memories: vec![
+                // Profiles arrive out of chronological order and interleaved by subject
+                mk_prof(2, "Melanie", "s5", "2023-06-10", 0.92, "Melanie paints landscapes."),
+                mk_prof(3, "Caroline", "s2", "2023-05-05", 0.80, "Caroline likes hiking."),
+                mk_prof(1, "Melanie", "s1", "2023-05-01", 0.70, "Melanie owns two dogs."),
+                // Episodics: s_a has #10 (0.95) and #2 (0.60); s_b has #5 (0.85)
+                mk_ep(10, "s_a", "2023-05-10", 0.95, "Session A later memory."),
+                mk_ep(5, "s_b", "2023-05-12", 0.85, "Session B memory."),
+                mk_ep(2, "s_a", "2023-05-10", 0.60, "Session A earlier memory."),
+            ],
+            trace: RecallTrace::default(),
+        };
+
+        let out = resp.format_for_llm();
+        // Subject Melanie (peak 0.92) precedes Caroline (peak 0.80), and within Melanie 2023-05-01 precedes 2023-06-10
+        let pos_m1 = out.find("Melanie owns two dogs.").unwrap();
+        let pos_m2 = out.find("Melanie paints landscapes.").unwrap();
+        let pos_c1 = out.find("Caroline likes hiking.").unwrap();
+        assert!(pos_m1 < pos_m2 && pos_m2 < pos_c1);
+        assert!(out.contains("(Session s5)"));
+
+        // Episodics: Session A (peak 0.95) co-locates #2 before #10 (`memory_id ASC`) ahead of Session B (peak 0.85)
+        let pos_a_early = out.find("Session A earlier memory.").unwrap();
+        let pos_a_late = out.find("Session A later memory.").unwrap();
+        let pos_b = out.find("Session B memory.").unwrap();
+        assert!(pos_a_early < pos_a_late && pos_a_late < pos_b);
+
+        // CRLF Profile rendering leaves no stray `\r`, NaN confidence doesn't panic, and `"me"` groups with `"user"`
+        let edge_resp = RecallResponse {
+            memories: vec![
+                mk_prof(11, "me", "s1", "2023-05-01", f32::NAN, "User owns Max.\r\nSource turns:\r\n[Turn 1 | user]: Max"),
+                mk_prof(12, "user", "s2", "2023-05-02", 0.90, "User likes Rust."),
+            ],
+            trace: RecallTrace::default(),
+        };
+        let edge_out = edge_resp.format_for_llm();
+        assert!(edge_out.contains("User owns Max. (Session s1)\nSource turns:"));
+        assert!(!edge_out.contains("\r (Session"));
+        assert!(edge_out.contains("- [user | 2023-05-01]"));
     }
 }

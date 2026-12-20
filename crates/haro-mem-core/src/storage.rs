@@ -71,12 +71,14 @@ pub fn expand_user_path(path: &Path) -> PathBuf {
     expand_tilde_with_home(raw, home.as_deref())
 }
 
+use crate::calendar::{format_iso_date, parse_event_time_key};
 use crate::error::{HaroError, Result};
 use crate::sync::{deterministic_legacy_uuid, generate_uuid_v7};
 use crate::tokenizer::estimate_tokens;
 use crate::types::{
     normalize_subject, BlockKind, BlockMetadata, BlockStatus, BlockTokenLimits, CompactionReport,
-    EngineStats, KeywordEntry, MemoryKind, MemoryRecord, MemoryStatus, PreparedMemory, StorageTier,
+    EngineStats, KeywordEntry, MemoryKind, MemoryRecord, MemoryStatus, PreparedMemory,
+    SealedBlockManifest, StorageTier,
 };
 
 /// Single-file embedded SQLite store implementing the three-layer memory model:
@@ -90,8 +92,43 @@ pub struct MemoryStore {
     db_path: Option<PathBuf>,
 }
 
+/// A single staged memory insert inside an atomic window consolidation batch.
+pub struct StagedWindowWrite<'a> {
+    pub item: &'a PreparedMemory,
+    pub source_id: Option<&'a str>,
+    pub event_time: Option<&'a str>,
+    pub supersede_ids: &'a [i64],
+    pub is_redaction: bool,
+    /// When `Some`, marks this write as a `MERGE` carrying the unmerged candidate fallback:
+    /// if any `supersede_ids` target is no longer active/unclaimed inside `BEGIN IMMEDIATE`,
+    /// atomically downgrade `MERGE -> ADD` by inserting `merge_fallback` (with its original
+    /// `merge_fallback_event_time`) and zero supersessions so concurrently deleted/redacted/superseded
+    /// profiles are never resurrected or misdated.
+    pub merge_fallback: Option<&'a PreparedMemory>,
+    pub merge_fallback_event_time: Option<&'a str>,
+}
+
+/// Result of [`MemoryStore::apply_consolidation_batch_atomic`].
+#[derive(Debug, Default)]
+pub struct ConsolidationBatchResult {
+    /// `(inserted_record, new_keywords_appended, sealed_summary_block_id, is_redaction)`.
+    pub inserted: Vec<(MemoryRecord, Vec<String>, Option<i64>, bool)>,
+    /// `(memory_id, uuid)` transitioned from `active` -> `superseded`.
+    pub superseded: Vec<(i64, String)>,
+    /// `(memory_id, uuid)` transitioned from `active` -> `deleted`.
+    pub forgotten: Vec<(i64, String)>,
+}
+
 impl MemoryStore {
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self> {
+        let raw_str = path.as_ref().to_string_lossy();
+        let trimmed = raw_str.trim();
+        if trimmed.is_empty() || trimmed == ":memory:" {
+            return Err(HaroError::Config(
+                "db_path must be a non-empty filesystem path (use open_in_memory() for ephemeral DBs)"
+                    .to_string(),
+            ));
+        }
         let expanded = expand_user_path(path.as_ref());
         if let Some(parent) = expanded.parent() {
             if !parent.as_os_str().is_empty() && !parent.exists() {
@@ -101,9 +138,20 @@ impl MemoryStore {
                         parent.display()
                     ))
                 })?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+                }
             }
         }
+        let existed = expanded.exists();
         let conn = Connection::open(&expanded)?;
+        #[cfg(unix)]
+        if !existed {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&expanded, std::fs::Permissions::from_mode(0o600));
+        }
         Self::init_conn(conn, Some(expanded))
     }
 
@@ -492,7 +540,11 @@ impl MemoryStore {
         limits: BlockTokenLimits,
     ) -> Result<(MemoryRecord, Vec<String>, Option<i64>)> {
         let now = unix_now();
-        let created_ts = created_at_override.filter(|&t| t > 0).unwrap_or(now);
+        let max_ts = now.saturating_add(86_400);
+        let created_ts = created_at_override
+            .filter(|&t| t > 0)
+            .map(|t| t.min(max_ts))
+            .unwrap_or(now);
         let norm_subject = normalize_subject(memory_kind, subject);
 
         let detail_tokens = estimate_tokens(detail_content);
@@ -880,6 +932,223 @@ impl MemoryStore {
         Ok((superseded, rec, new_kws, sealed_block_id))
     }
 
+    /// Atomically commit an entire window's consolidation + erasure batch inside ONE SQLite
+    /// `BEGIN IMMEDIATE` transaction:
+    /// 1) Transitions all unique active `supersede_ids` across `writes` to `superseded`
+    /// 2) Transitions all unique active `forget_ids` (not already tombstoned) to `deleted`
+    /// 3) Inserts every `StagedWindowWrite` with fresh UUIDv7 and per-write `source_id`/`event_time`
+    ///
+    /// Short-circuits with zero DB lock when both `writes` and `forget_ids` are empty.
+    pub fn apply_consolidation_batch_atomic(
+        &self,
+        namespace: &str,
+        model_version: &str,
+        writes: &[StagedWindowWrite<'_>],
+        forget_ids: &[i64],
+        limits: BlockTokenLimits,
+    ) -> Result<ConsolidationBatchResult> {
+        if writes.is_empty() && forget_ids.is_empty() {
+            return Ok(ConsolidationBatchResult::default());
+        }
+
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let now = unix_now();
+
+        let mut tombstoned_in_tx: HashSet<i64> = HashSet::new();
+        let mut superseded: Vec<(i64, String)> = Vec::new();
+        let mut forgotten: Vec<(i64, String)> = Vec::new();
+        let mut allow_insert = vec![true; writes.len()];
+        let mut use_merge_fallback = vec![false; writes.len()];
+
+        // 1) Supersede targets across all writes
+        // For `is_redaction` and `MERGE` (`merge_fallback.is_some()`) writes, enforce strict
+        // TOCTOU protection inside `BEGIN IMMEDIATE`: every target must still be active and
+        // unclaimed. On failure:
+        // - `is_redaction`: abort insert so concurrently deleted records are never resurrected.
+        // - `MERGE`: downgrade atomically to inserting `merge_fallback` with 0 supersessions so
+        //   concurrently deleted/redacted PII is never resurrected while the new fact is preserved.
+        for (idx, w) in writes.iter().enumerate() {
+            if w.is_redaction || w.merge_fallback.is_some() {
+                let mut uniq_targets: Vec<i64> = w.supersede_ids.to_vec();
+                uniq_targets.sort_unstable();
+                uniq_targets.dedup();
+                if uniq_targets.is_empty() {
+                    if w.is_redaction {
+                        allow_insert[idx] = false;
+                    } else {
+                        use_merge_fallback[idx] = true;
+                    }
+                    continue;
+                }
+                let mut verified_targets: Vec<(i64, String)> =
+                    Vec::with_capacity(uniq_targets.len());
+                let mut all_active = true;
+                for &old_id in &uniq_targets {
+                    if tombstoned_in_tx.contains(&old_id) {
+                        all_active = false;
+                        break;
+                    }
+                    let row: Option<(String, String)> = tx
+                        .query_row(
+                            "SELECT status, COALESCE(uuid, '') FROM memories WHERE namespace = ?1 AND id = ?2",
+                            params![namespace, old_id],
+                            |r| Ok((r.get(0)?, r.get(1)?)),
+                        )
+                        .optional()?;
+                    match row {
+                        Some((cur_status, old_uuid)) if cur_status == "active" => {
+                            verified_targets.push((old_id, old_uuid));
+                        }
+                        _ => {
+                            all_active = false;
+                            break;
+                        }
+                    }
+                }
+                if !all_active {
+                    if w.is_redaction {
+                        allow_insert[idx] = false;
+                    } else {
+                        use_merge_fallback[idx] = true;
+                    }
+                    continue;
+                }
+                for (old_id, old_uuid) in verified_targets {
+                    tombstoned_in_tx.insert(old_id);
+                    let changed = tx.execute(
+                        "UPDATE memories SET status = ?1, updated_at = ?2 WHERE id = ?3 AND namespace = ?4 AND status = 'active'",
+                        params![MemoryStatus::Superseded.as_str(), now, old_id, namespace],
+                    )?;
+                    if changed > 0 {
+                        tx.execute(
+                            "UPDATE keywords
+                             SET active_ref_count = MAX(0, active_ref_count - 1)
+                             WHERE kw_id IN (SELECT kw_id FROM memory_keywords WHERE memory_id = ?1)",
+                            params![old_id],
+                        )?;
+                        superseded.push((old_id, old_uuid));
+                    }
+                }
+                continue;
+            }
+
+            for &old_id in w.supersede_ids {
+                if !tombstoned_in_tx.insert(old_id) {
+                    continue;
+                }
+                let row: Option<(String, String)> = tx
+                    .query_row(
+                        "SELECT status, COALESCE(uuid, '') FROM memories WHERE namespace = ?1 AND id = ?2",
+                        params![namespace, old_id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?;
+                if let Some((cur_status, old_uuid)) = row {
+                    if cur_status == "active" {
+                        let changed = tx.execute(
+                            "UPDATE memories SET status = ?1, updated_at = ?2 WHERE id = ?3 AND namespace = ?4 AND status = 'active'",
+                            params![MemoryStatus::Superseded.as_str(), now, old_id, namespace],
+                        )?;
+                        if changed > 0 {
+                            tx.execute(
+                                "UPDATE keywords
+                                 SET active_ref_count = MAX(0, active_ref_count - 1)
+                                 WHERE kw_id IN (SELECT kw_id FROM memory_keywords WHERE memory_id = ?1)",
+                                params![old_id],
+                            )?;
+                            superseded.push((old_id, old_uuid));
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2) Delete explicit forget targets (skipping any ID already superseded above)
+        for &fid in forget_ids {
+            if !tombstoned_in_tx.insert(fid) {
+                continue;
+            }
+            let row: Option<(String, String)> = tx
+                .query_row(
+                    "SELECT status, COALESCE(uuid, '') FROM memories WHERE namespace = ?1 AND id = ?2",
+                    params![namespace, fid],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            if let Some((cur_status, old_uuid)) = row {
+                if cur_status == "active" {
+                    let changed = tx.execute(
+                        "UPDATE memories SET status = ?1, updated_at = ?2 WHERE id = ?3 AND namespace = ?4 AND status = 'active'",
+                        params![MemoryStatus::Deleted.as_str(), now, fid, namespace],
+                    )?;
+                    if changed > 0 {
+                        tx.execute(
+                            "UPDATE keywords
+                             SET active_ref_count = MAX(0, active_ref_count - 1)
+                             WHERE kw_id IN (SELECT kw_id FROM memory_keywords WHERE memory_id = ?1)",
+                            params![fid],
+                        )?;
+                        forgotten.push((fid, old_uuid));
+                    }
+                }
+            }
+        }
+
+        // 3) Insert all permitted staged writes
+        let mut inserted = Vec::with_capacity(writes.len());
+        for (idx, w) in writes.iter().enumerate() {
+            if !allow_insert[idx] {
+                continue;
+            }
+            let (effective_item, effective_event_time) = if use_merge_fallback[idx] {
+                (
+                    w.merge_fallback.unwrap_or(w.item),
+                    w.merge_fallback_event_time,
+                )
+            } else {
+                (w.item, w.event_time)
+            };
+            let new_uuid = generate_uuid_v7();
+            let (rec, new_kws, sealed_block_id) = Self::insert_memory_in_tx(
+                &tx,
+                namespace,
+                model_version,
+                &new_uuid,
+                None,
+                effective_item.memory_kind,
+                effective_item.subject.as_deref(),
+                &effective_item.detail,
+                &effective_item.summary,
+                &effective_item.keywords,
+                w.source_id,
+                effective_event_time,
+                MemoryStatus::Active,
+                None,
+                limits,
+            )?;
+            inserted.push((rec, new_kws, sealed_block_id, w.is_redaction));
+        }
+
+        tx.commit()?;
+        Ok(ConsolidationBatchResult {
+            inserted,
+            superseded,
+            forgotten,
+        })
+    }
+
+    /// Lightweight indexed count of active memories in `namespace` (avoids full `stats()`).
+    pub fn count_active_memories(&self, namespace: &str) -> Result<usize> {
+        let conn = self.lock_conn();
+        let cnt: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM memories WHERE namespace = ?1 AND status = 'active'",
+            params![namespace],
+            |r| r.get(0),
+        )?;
+        Ok(cnt.max(0) as usize)
+    }
+
     /// Top high-frequency active keywords for controlled vocabulary alignment during ingestion.
     pub fn top_reference_keywords(&self, namespace: &str, limit: usize) -> Result<Vec<String>> {
         let conn = self.lock_conn();
@@ -1265,6 +1534,49 @@ impl MemoryStore {
         Ok(results)
     }
 
+    /// Lookup active memories matching any of `kw_ids`, returning each record along with the
+    /// exact sorted, deduplicated list of matched `kw_id`s (enables IDF scoring, non-hub
+    /// specificity gates, and non-subject keyword checks during write-time semantic recall).
+    pub fn lookup_memory_keyword_hits(
+        &self,
+        namespace: &str,
+        kw_ids: &[i64],
+    ) -> Result<Vec<(MemoryRecord, Vec<i64>)>> {
+        let unique_kw_ids: HashSet<i64> = kw_ids.iter().copied().collect();
+        if unique_kw_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.lock_conn();
+        let mut mem_hits: HashMap<i64, Vec<i64>> = HashMap::new();
+        let mut stmt = conn.prepare(
+            "SELECT m.id FROM memories m
+             INNER JOIN memory_keywords mk ON m.id = mk.memory_id
+             WHERE m.namespace = ?1 AND m.status = 'active' AND mk.kw_id = ?2",
+        )?;
+        for kid in unique_kw_ids {
+            let ids = stmt.query_map(params![namespace, kid], |r| r.get::<_, i64>(0))?;
+            for id_res in ids {
+                let mid = id_res?;
+                mem_hits.entry(mid).or_default().push(kid);
+            }
+        }
+        let mut results = Vec::with_capacity(mem_hits.len());
+        for (mid, mut matched_kids) in mem_hits {
+            if let Some(rec) = Self::fetch_active_memory_inner(&conn, namespace, mid)? {
+                matched_kids.sort_unstable();
+                matched_kids.dedup();
+                results.push((rec, matched_kids));
+            }
+        }
+        results.sort_by(|a, b| {
+            b.1.len()
+                .cmp(&a.1.len())
+                .then_with(|| b.0.created_at.cmp(&a.0.created_at))
+                .then_with(|| a.0.id.cmp(&b.0.id))
+        });
+        Ok(results)
+    }
+
     /// Count active memories indexed under each `kw_id` (used to identify high-fanout Pass-1 hub keywords).
     pub fn count_active_hits_for_keywords(
         &self,
@@ -1293,6 +1605,67 @@ impl MemoryStore {
         Ok(counts)
     }
 
+    /// Deterministically fetch up to `limit` active memories whose parsed `event_time` civil day
+    /// falls inside any `(start_day, end_day)` range in `day_ranges` (zero schema changes, <1ms).
+    /// Ranks closest-to-range-midpoint first, then newest `updated_at DESC, id DESC`.
+    pub fn lookup_active_memories_by_date_ranges(
+        &self,
+        namespace: &str,
+        day_ranges: &[(i64, i64)],
+        limit: usize,
+    ) -> Result<Vec<MemoryRecord>> {
+        if day_ranges.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "SELECT id, event_time, updated_at
+             FROM memories
+             WHERE namespace = ?1
+               AND status = 'active'
+               AND event_time IS NOT NULL
+               AND event_time != ''",
+        )?;
+        let mut matched: Vec<(u128, i64, i64)> = Vec::new(); // (dist_to_mid, updated_at, id)
+        let mut rows = stmt.query(params![namespace])?;
+        while let Some(row) = rows.next()? {
+            let id: i64 = row.get(0)?;
+            let et: String = row.get(1)?;
+            let updated_at: i64 = row.get(2)?;
+            if let Some((y, mo, d, _, _)) = crate::calendar::parse_event_time_key(&et) {
+                let day = crate::calendar::days_from_civil(y, mo, d);
+                let mut best_dist: Option<u128> = None;
+                for &(s, e) in day_ranges {
+                    if day >= s && day <= e {
+                        let mid = (i128::from(s) + i128::from(e)) / 2;
+                        let dist = i128::from(day).abs_diff(mid);
+                        best_dist = Some(best_dist.map_or(dist, |cur| cur.min(dist)));
+                    }
+                }
+                if let Some(dist) = best_dist {
+                    matched.push((dist, updated_at, id));
+                }
+            }
+        }
+        drop(rows);
+        drop(stmt);
+        if matched.is_empty() {
+            return Ok(Vec::new());
+        }
+        matched.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| b.2.cmp(&a.2))
+        });
+        let mut out = Vec::with_capacity(matched.len().min(limit));
+        for (_, _, id) in matched.into_iter().take(limit) {
+            if let Some(rec) = Self::fetch_active_memory_inner(&conn, namespace, id)? {
+                out.push(rec);
+            }
+        }
+        Ok(out)
+    }
+
     /// Filter candidate memory IDs against SQLite (tombstone check!) and return active `MemoryRecord`s.
     pub fn fetch_active_memories(
         &self,
@@ -1313,7 +1686,7 @@ impl MemoryStore {
         Ok(out)
     }
 
-    /// Fetch up to `limit` active memories sharing a given `source_id` in chronological insert order
+    /// Fetch up to `limit` active episodic memories sharing a given `source_id` in chronological insert order
     /// (`id ASC`), leveraging `idx_memories_source`. Strictly ignores tombstoned (`deleted`/`superseded`) rows.
     pub fn fetch_active_memories_by_source_id(
         &self,
@@ -1344,6 +1717,166 @@ impl MemoryStore {
             if let Some(rec) = Self::fetch_active_memory_inner(&conn, namespace, mid)? {
                 out.push(rec);
             }
+        }
+        Ok(out)
+    }
+
+    /// Map each `summary_block_id` to all active `Episodic` memory IDs inside that block.
+    /// Zero schema changes; uses `idx_memories_ns_status` / `idx_memories_block`.
+    pub fn active_episodic_ids_by_block(&self, namespace: &str) -> Result<HashMap<i64, Vec<i64>>> {
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "SELECT summary_block_id, id
+             FROM memories
+             WHERE namespace = ?1 AND memory_kind = 'episodic' AND status = 'active'
+             ORDER BY summary_block_id ASC, id ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![namespace], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let mut map: HashMap<i64, Vec<i64>> = HashMap::new();
+        for (bid, mid) in rows {
+            map.entry(bid).or_default().push(mid);
+        }
+        Ok(map)
+    }
+
+    /// Indexed keyword-ID overlap counts per `summary_block_id` for active episodic memories.
+    /// Pure SQLite join on `memory_keywords` + `memories`; never uses `LIKE '%...%'`.
+    pub fn block_keyword_id_overlap(
+        &self,
+        namespace: &str,
+        kw_ids: &[i64],
+    ) -> Result<HashMap<i64, usize>> {
+        if kw_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut uniq: Vec<i64> = kw_ids.to_vec();
+        uniq.sort_unstable();
+        uniq.dedup();
+        let conn = self.lock_conn();
+        // Fixed 2-parameter statement avoids SQLITE_MAX_VARIABLE_NUMBER on large kw_ids slices.
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT m.summary_block_id
+             FROM memory_keywords mk
+             JOIN memories m ON m.id = mk.memory_id
+             WHERE m.namespace = ?1
+               AND m.memory_kind = 'episodic'
+               AND m.status = 'active'
+               AND mk.kw_id = ?2",
+        )?;
+        let mut counts: HashMap<i64, usize> = HashMap::new();
+        for kid in uniq {
+            let mut rows = stmt.query(params![namespace, kid])?;
+            while let Some(row) = rows.next()? {
+                let bid: i64 = row.get(0)?;
+                *counts.entry(bid).or_insert(0) += 1;
+            }
+        }
+        Ok(counts)
+    }
+
+    /// Build deterministic, append-only manifests for **ALL** `status = 'sealed'` `BlockKind::Summary`
+    /// blocks in `ORDER BY block_id ASC`, ignoring tombstones (`status`) so `<block_manifest>`
+    /// stays byte-for-byte immutable across queries and tombstoning until compaction.
+    /// Guarantees every sealed summary block emits an entry even if it has 0 keywords (`LEFT JOIN`).
+    pub fn all_sealed_summary_block_manifests(
+        &self,
+        namespace: &str,
+        top_k: usize,
+    ) -> Result<Vec<SealedBlockManifest>> {
+        let conn = self.lock_conn();
+        let sealed_ids: Vec<i64> = {
+            let mut stmt = conn.prepare(
+                "SELECT block_id FROM blocks
+                 WHERE namespace = ?1 AND kind = 'summary' AND status = 'sealed'
+                 ORDER BY block_id ASC",
+            )?;
+            let rows = stmt
+                .query_map(params![namespace], |r| r.get(0))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            rows
+        };
+        if sealed_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        // Date ranges per sealed block (all rows regardless of tombstone status for KV immutability).
+        type Ymd = (i32, u32, u32);
+        let mut date_bounds: HashMap<i64, (Ymd, Ymd)> = HashMap::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT b.block_id, m.event_time
+                 FROM blocks b
+                 LEFT JOIN memories m
+                   ON m.namespace = b.namespace AND m.summary_block_id = b.block_id
+                 WHERE b.namespace = ?1 AND b.kind = 'summary' AND b.status = 'sealed'
+                 ORDER BY b.block_id ASC, m.id ASC",
+            )?;
+            let mut rows = stmt.query(params![namespace])?;
+            while let Some(row) = rows.next()? {
+                let bid: i64 = row.get(0)?;
+                let ev: Option<String> = row.get(1)?;
+                if let Some((y, mo, d, _, _)) = ev.as_deref().and_then(parse_event_time_key) {
+                    let ymd = (y, mo, d);
+                    date_bounds
+                        .entry(bid)
+                        .and_modify(|(mn, mx)| {
+                            if ymd < *mn {
+                                *mn = ymd;
+                            }
+                            if ymd > *mx {
+                                *mx = ymd;
+                            }
+                        })
+                        .or_insert((ymd, ymd));
+                }
+            }
+        }
+
+        // Top-K keywords per sealed block (`COUNT(*) DESC, kw_id ASC`, all rows regardless of tombstone).
+        let mut kw_by_block: HashMap<i64, Vec<String>> = HashMap::new();
+        if top_k > 0 {
+            let mut stmt = conn.prepare(
+                "SELECT m.summary_block_id, k.text, COUNT(*) AS cnt, k.kw_id
+                 FROM blocks b
+                 JOIN memories m
+                   ON m.namespace = b.namespace AND m.summary_block_id = b.block_id
+                 JOIN memory_keywords mk ON mk.memory_id = m.id
+                 JOIN keywords k ON k.kw_id = mk.kw_id
+                 WHERE b.namespace = ?1 AND b.kind = 'summary' AND b.status = 'sealed'
+                 GROUP BY m.summary_block_id, k.kw_id, k.text
+                 ORDER BY m.summary_block_id ASC, cnt DESC, k.kw_id ASC",
+            )?;
+            let mut rows = stmt.query(params![namespace])?;
+            while let Some(row) = rows.next()? {
+                let bid: i64 = row.get(0)?;
+                let text: String = row.get(1)?;
+                let list = kw_by_block.entry(bid).or_default();
+                if list.len() < top_k {
+                    list.push(text);
+                }
+            }
+        }
+
+        let mut out = Vec::with_capacity(sealed_ids.len());
+        for bid in sealed_ids {
+            let (min_date, max_date) = match date_bounds.get(&bid) {
+                Some(&(mn, mx)) => (
+                    Some(format_iso_date(mn.0, mn.1, mn.2)),
+                    Some(format_iso_date(mx.0, mx.1, mx.2)),
+                ),
+                None => (None, None),
+            };
+            let top_keywords = kw_by_block.remove(&bid).unwrap_or_default();
+            out.push(SealedBlockManifest {
+                block_id: bid,
+                min_date,
+                max_date,
+                top_keywords,
+            });
         }
         Ok(out)
     }
@@ -2329,9 +2862,10 @@ impl MemoryStore {
                     tx.commit()?;
                     return Ok(false);
                 }
+                let clamped_ts = ts.min(unix_now().saturating_add(86_400));
                 tx.execute(
                     "UPDATE memories SET status = ?1, updated_at = ?2 WHERE id = ?3",
-                    params![safe_status.as_str(), ts.max(unix_now()), memory_id],
+                    params![safe_status.as_str(), clamped_ts.max(unix_now()), memory_id],
                 )?;
                 tx.execute(
                     "UPDATE keywords
@@ -2347,13 +2881,14 @@ impl MemoryStore {
                 Ok(true)
             }
             None => {
+                let clamped_ts = ts.min(unix_now().saturating_add(86_400));
                 tx.execute(
                     "INSERT INTO sync_pending_tombstones(namespace, target_uuid, status, ts)
                      VALUES(?1, ?2, ?3, ?4)
                      ON CONFLICT(namespace, target_uuid) DO UPDATE SET
                         status = excluded.status,
                         ts = MAX(sync_pending_tombstones.ts, excluded.ts)",
-                    params![namespace, target_uuid, safe_status.as_str(), ts],
+                    params![namespace, target_uuid, safe_status.as_str(), clamped_ts],
                 )?;
                 tx.execute(
                     "INSERT OR IGNORE INTO sync_exported_tombstones(namespace, uuid) VALUES(?1, ?2)",
@@ -3325,5 +3860,276 @@ mod tests {
             .unwrap();
         assert_eq!(sealed_blk_after.status, BlockStatus::Sealed);
         assert_eq!(sealed_blk_after.kv_tier, StorageTier::HostRam);
+    }
+
+    #[test]
+    fn consolidation_batch_atomic_toctou_redaction_guard_and_keyword_hit_helpers() {
+        let store = MemoryStore::open_in_memory().unwrap();
+        let limits = BlockTokenLimits {
+            keyword: 4096,
+            summary: 4096,
+            profile: 4096,
+        };
+        assert_eq!(store.count_active_memories("ns1").unwrap(), 0);
+
+        // Short-circuit on empty batch
+        let empty = store
+            .apply_consolidation_batch_atomic("ns1", "m1", &[], &[], limits)
+            .unwrap();
+        assert!(empty.inserted.is_empty() && empty.superseded.is_empty() && empty.forgotten.is_empty());
+
+        // Seed 3 records in ns1 and 1 in ns2
+        let (r1, _, _) = store
+            .insert_memory_typed(
+                "ns1",
+                "m1",
+                MemoryKind::Profile,
+                Some("user"),
+                "User lives in Shanghai and likes tea.",
+                "Lives in Shanghai, likes tea.",
+                &["Shanghai".into(), "tea".into()],
+                Some("s1"),
+                Some("2026-01-01"),
+                limits,
+            )
+            .unwrap();
+        let (r2, _, _) = store
+            .insert_memory_typed(
+                "ns1",
+                "m1",
+                MemoryKind::Episodic,
+                None,
+                "User visited Kyoto.",
+                "Visited Kyoto.",
+                &["Kyoto".into(), "tea".into()],
+                Some("s2"),
+                Some("2026-01-02"),
+                limits,
+            )
+            .unwrap();
+        let (r3, _, _) = store
+            .insert_memory_typed(
+                "ns1",
+                "m1",
+                MemoryKind::Profile,
+                Some("user"),
+                "Phone is 1380000 and loves Rust.",
+                "Phone 1380000, loves Rust.",
+                &["1380000".into(), "Rust".into()],
+                Some("s3"),
+                Some("2026-01-03"),
+                limits,
+            )
+            .unwrap();
+        let (other_ns, _, _) = store
+            .insert_memory_typed(
+                "ns2",
+                "m1",
+                MemoryKind::Episodic,
+                None,
+                "Other tenant record.",
+                "Other tenant.",
+                &["Kyoto".into()],
+                None,
+                None,
+                limits,
+            )
+            .unwrap();
+        assert_eq!(store.count_active_memories("ns1").unwrap(), 3);
+
+        // Lookup keyword hits + block overlap
+        let kw_blocks = store.list_blocks("ns1", BlockKind::Keyword, 100, 0.25).unwrap();
+        let kws = store.keywords_in_block("ns1", kw_blocks[0].block_id).unwrap();
+        let tea_id = kws
+            .iter()
+            .find(|k| k.text.eq_ignore_ascii_case("tea"))
+            .unwrap()
+            .kw_id;
+        let kyoto_id = kws
+            .iter()
+            .find(|k| k.text.eq_ignore_ascii_case("kyoto"))
+            .unwrap()
+            .kw_id;
+        let hits = store
+            .lookup_memory_keyword_hits("ns1", &[tea_id, kyoto_id])
+            .unwrap();
+        let hit_r2 = hits.iter().find(|(m, _)| m.id == r2.id).unwrap();
+        assert_eq!(hit_r2.1.len(), 2);
+        let blk_ov = store
+            .block_keyword_id_overlap("ns1", &[tea_id, kyoto_id])
+            .unwrap();
+        assert_eq!(blk_ov.get(&r2.summary_block_id).copied(), Some(2));
+
+        // Concurrent deletion of r3 BEFORE redaction commits -> TOCTOU guard MUST refuse to resurrect!
+        store
+            .tombstone_memory("ns1", r3.id, MemoryStatus::Deleted)
+            .unwrap();
+        let redact_item = PreparedMemory {
+            memory_kind: MemoryKind::Profile,
+            subject: Some("user".into()),
+            detail: "User loves Rust.".into(),
+            summary: "Loves Rust.".into(),
+            keywords: vec!["Rust".into()],
+        };
+        let add_item = PreparedMemory {
+            memory_kind: MemoryKind::Profile,
+            subject: Some("user".into()),
+            detail: "User lives in Hangzhou and likes tea.".into(),
+            summary: "Lives in Hangzhou, likes tea.".into(),
+            keywords: vec!["Hangzhou".into(), "tea".into()],
+        };
+        let writes = [
+            StagedWindowWrite {
+                item: &add_item,
+                source_id: Some("s4"),
+                event_time: Some("2026-02-01"),
+                supersede_ids: &[r1.id],
+                is_redaction: false,
+                merge_fallback: None,
+                merge_fallback_event_time: None,
+            },
+            StagedWindowWrite {
+                item: &redact_item,
+                source_id: Some("s3"),
+                event_time: Some("2026-01-03"),
+                supersede_ids: &[r3.id],
+                is_redaction: true,
+                merge_fallback: None,
+                merge_fallback_event_time: None,
+            },
+        ];
+        // Also try forgetting r1 (already superseded) and other_ns (wrong namespace) + r2 (valid)
+        let batch = store
+            .apply_consolidation_batch_atomic(
+                "ns1",
+                "m1",
+                &writes,
+                &[r1.id, r2.id, other_ns.id],
+                limits,
+            )
+            .unwrap();
+        assert_eq!(
+            batch.inserted.len(),
+            1,
+            "redaction whose target was concurrently deleted must NOT insert a resurrected active record"
+        );
+        assert_eq!(batch.superseded.len(), 1);
+        assert_eq!(batch.superseded[0].0, r1.id);
+        assert_eq!(batch.forgotten.len(), 1);
+        assert_eq!(batch.forgotten[0].0, r2.id);
+        assert_eq!(store.count_active_memories("ns1").unwrap(), 1);
+        assert_eq!(store.count_active_memories("ns2").unwrap(), 1);
+    }
+
+    #[test]
+    fn lookup_active_memories_by_date_ranges_filters_dates_and_tombstones() {
+        let store = MemoryStore::open_in_memory().unwrap();
+        let limits = BlockTokenLimits {
+            keyword: 4096,
+            summary: 4096,
+            profile: 4096,
+        };
+        let (m1, _, _) = store
+            .insert_memory_typed(
+                "ns1",
+                "m1",
+                MemoryKind::Episodic,
+                None,
+                "May event.",
+                "May event.",
+                &["may".into()],
+                Some("s1"),
+                Some("2023-05-10"),
+                limits,
+            )
+            .unwrap();
+        let (m2, _, _) = store
+            .insert_memory_typed(
+                "ns1",
+                "m1",
+                MemoryKind::Episodic,
+                None,
+                "Deleted May event.",
+                "Deleted May event.",
+                &["may".into()],
+                Some("s2"),
+                Some("2023-05-12"),
+                limits,
+            )
+            .unwrap();
+        let (_m3, _, _) = store
+            .insert_memory_typed(
+                "ns1",
+                "m1",
+                MemoryKind::Episodic,
+                None,
+                "October event.",
+                "October event.",
+                &["oct".into()],
+                Some("s3"),
+                Some("2023-10-01"),
+                limits,
+            )
+            .unwrap();
+        store
+            .tombstone_memory("ns1", m2.id, MemoryStatus::Deleted)
+            .unwrap();
+
+        let ranges = crate::calendar::extract_query_date_ranges("What happened in May 2023?");
+        let hits = store
+            .lookup_active_memories_by_date_ranges("ns1", &ranges, 10)
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, m1.id);
+
+        // Extreme i64 range bounds must never overflow or panic
+        let extreme = store
+            .lookup_active_memories_by_date_ranges("ns1", &[(i64::MIN, i64::MAX)], 10)
+            .unwrap();
+        assert_eq!(extreme.len(), 2);
+
+        // Empty or `:memory:` path MUST be rejected by `MemoryStore::open` (prevents silent ephemeral DBs)
+        assert!(MemoryStore::open("").is_err());
+        assert!(MemoryStore::open("   ").is_err());
+        assert!(MemoryStore::open(":memory:").is_err());
+
+        // Atomic MERGE TOCTOU guard: if a MERGE target was concurrently deleted before commit,
+        // `apply_consolidation_batch_atomic` MUST insert `merge_fallback` instead of resurrected merged text!
+        let merged_item = PreparedMemory {
+            memory_kind: MemoryKind::Profile,
+            subject: Some("user".into()),
+            detail: "User's SECRET_OLD_PHONE is 555-1234 and likes oolong tea.".into(),
+            summary: "Old phone 555-1234 and likes oolong tea.".into(),
+            keywords: vec!["oolong".into()],
+        };
+        let fallback_item = PreparedMemory {
+            memory_kind: MemoryKind::Profile,
+            subject: Some("user".into()),
+            detail: "User likes oolong tea.".into(),
+            summary: "Likes oolong tea.".into(),
+            keywords: vec!["oolong".into()],
+        };
+        let toctou_write = [StagedWindowWrite {
+            item: &merged_item,
+            source_id: Some("s_merge"),
+            event_time: Some("2023-06-01"),
+            supersede_ids: &[m2.id], // m2 was already tombstoned!
+            is_redaction: false,
+            merge_fallback: Some(&fallback_item),
+            merge_fallback_event_time: None,
+        }];
+        let res = store
+            .apply_consolidation_batch_atomic("ns1", "m1", &toctou_write, &[], limits)
+            .unwrap();
+        assert_eq!(res.inserted.len(), 1);
+        assert!(
+            !res.inserted[0].0.detail_content.contains("SECRET_OLD_PHONE"),
+            "concurrently deleted target content must NEVER be resurrected via stale MERGE"
+        );
+        assert!(res.inserted[0].0.detail_content.contains("oolong tea"));
+        assert_eq!(
+            res.inserted[0].0.event_time, None,
+            "TOCTOU MERGE->ADD fallback must preserve candidate's original event_time"
+        );
     }
 }

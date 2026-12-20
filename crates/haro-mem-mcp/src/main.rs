@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use clap::Parser;
-use haro_mem_core::{HaroEngine, MemoryKind, RememberRequest, SessionTurn};
+use haro_mem_core::{HaroEngine, RememberRequest, RememberResponse, SessionTurn};
 use haro_mem_mcp::{resolve_config, ConfigOverrides, OpenAiCompatBackend};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -60,6 +60,10 @@ struct Args {
     /// Optional unique device/agent ID for Op-Log ownership (overrides config file & HARO_DEVICE_ID)
     #[arg(long)]
     device_id: Option<String>,
+
+    /// Expose admin/ops tools (`haro_list`, `haro_stats`, `haro_compact`, `haro_sync`) in addition to `haro_recall` and `haro_remember`
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    expose_admin_tools: Option<bool>,
 }
 
 impl From<&Args> for ConfigOverrides {
@@ -74,45 +78,57 @@ impl From<&Args> for ConfigOverrides {
             namespace: args.namespace.clone(),
             fallback_mode: args.fallback_mode.clone(),
             disable_thinking: args.disable_thinking,
+            expose_admin_tools: args.expose_admin_tools,
             sync_dir: args.sync_dir.clone(),
             device_id: args.device_id.clone(),
         }
     }
 }
 
-const KNOWN_TOOLS: &[&str] = &[
-    "haro_remember",
-    "haro_remember_structured",
-    "haro_recall",
-    "haro_update",
-    "haro_forget",
-    "haro_list",
-    "haro_sync",
-    "haro_stats",
-    "haro_compact",
-];
+const CORE_TOOLS: &[&str] = &["haro_recall", "haro_remember"];
+const ADMIN_TOOLS: &[&str] = &["haro_list", "haro_stats", "haro_compact", "haro_sync"];
+const REMOVED_CRUD_TOOLS: &[&str] = &["haro_remember_structured", "haro_update", "haro_forget"];
 
-const SERVER_INSTRUCTIONS: &str = "\
-HaroMemory provides persistent long-term memory across conversations. Use it proactively without waiting for the user to ask:
+fn validate_tool_access(name: &str, expose_admin_tools: bool) -> std::result::Result<(), String> {
+    if CORE_TOOLS.contains(&name) {
+        return Ok(());
+    }
+    if ADMIN_TOOLS.contains(&name) {
+        if expose_admin_tools {
+            return Ok(());
+        }
+        return Err(format!(
+            "Tool `{name}` is disabled by default (admin/ops tool). Enable `expose_admin_tools: true` in ~/.haro/config.json, pass `--expose-admin-tools`, set `HARO_EXPOSE_ADMIN_TOOLS=true`, or use the `haro` CLI."
+        ));
+    }
+    if REMOVED_CRUD_TOOLS.contains(&name) {
+        return Err(format!(
+            "Tool `{name}` was removed in HaroMemory v0.5+. Use `haro_remember` instead — it autonomously recalls related memories and performs atomic extraction, update, profile merge, or forget/redact (for raw manual edits, use the `haro` CLI)."
+        ));
+    }
+    Err(format!("Invalid params: unknown tool `{name}`"))
+}
 
-1. PROACTIVE RECALL (`haro_recall` / `haro_list`):
+const SERVER_INSTRUCTIONS_CORE: &str = "\
+HaroMemory provides persistent autonomous long-term memory across conversations via two tools (`haro_recall` and `haro_remember`). Use them proactively without waiting for the user to ask:
+
+1. PROACTIVE RECALL (`haro_recall`):
    - Call `haro_recall` automatically at the start of a new conversation or task whenever prior context could help.
-   - Call whenever the user references past work, projects, preferences, environment setup, deadlines, decisions, or says things like 'as before', 'my setup', or 'continue'.
+   - Call whenever the user references past work, projects, preferences, environment setup, deadlines, decisions, or says 'as before', 'my setup', or 'continue'.
    - Keep `query` focused on the key entities, topic, or question.
-   - Use `haro_list` when inspecting recent memories chronologically or auditing stored memories.
 
-2. PROACTIVE REMEMBER (`haro_remember_structured` / `haro_remember`):
-   - Save durable, cross-session facts automatically when they emerge: user preferences & habits, technical/architecture decisions, project conventions & paths, recurring environment caveats/workarounds, key milestones/deadlines, and user corrections.
-   - Prefer `haro_remember_structured` (~1ms, zero extra LLM call) when you have already distilled a single clear, non-conflicting fact into `detail`, `summary`, and crisp atomic `keywords`. Set `memory_kind: 'profile'` (with optional `subject`, defaulting to `'user'`) for enduring user preferences, rules, constraints, environment setups, or persona traits; use `memory_kind: 'episodic'` (default) for dated events, milestones, and debugging logs.
-   - Use `haro_remember` for raw multi-turn transcripts, dense notes with multiple facts, or updates that may conflict with earlier memories (runs automatic dual-stream profile + episodic extraction & conflict resolution; include `session_time` when known).
+2. AUTONOMOUS REMEMBER (`haro_remember`):
+   - Call `haro_remember` automatically whenever durable cross-session facts emerge: user preferences, habits, technical decisions, project paths, recurring workarounds, deadlines, corrections, or explicit forget requests.
+   - `haro_remember` automatically recalls relevant existing memories and atomically splits, adds, updates, merges profiles, or forgets/redacts outdated facts — you do NOT need to manually look up memory IDs first.
+   - Pass `turns` for multi-turn exchanges (or `text` for a single note), and include `session_time` when known. For forget requests, preserve the user's own phrasing.
 
-3. PROACTIVE MAINTENANCE & SYNC (`haro_update` / `haro_forget` / `haro_sync`):
-   - When the user revises, corrects, or supersedes a previously recalled memory, immediately call `haro_update` (or `haro_forget` if revoked/obsolete).
-   - Multi-device Op-Log sync (`sync_dir`) pulls remote updates automatically on every read/write; call `haro_sync` when you want an explicit bidirectional sync report.
-
-4. PRIVACY & HYGIENE:
+3. PRIVACY & HYGIENE:
    - NEVER store secrets, API keys, passwords, tokens, private keys, or sensitive personal PII (ID numbers, bank/card details, home addresses).
    - Do not store transient one-off debugging logs or trivial chit-chat.";
+
+const SERVER_INSTRUCTIONS_ADMIN_SUFFIX: &str = "\n\n\
+4. ADMIN / OPS TOOLS (`haro_list`, `haro_stats`, `haro_compact`, `haro_sync`):
+   - Admin tools are enabled on this server for chronological inspection, health stats, idle compaction, and explicit Op-Log sync.";
 
 fn negotiate_protocol_version(requested: Option<&str>) -> &'static str {
     match requested {
@@ -121,7 +137,12 @@ fn negotiate_protocol_version(requested: Option<&str>) -> &'static str {
     }
 }
 
-fn initialize_result(requested_version: Option<&str>) -> Value {
+fn initialize_result(requested_version: Option<&str>, expose_admin_tools: bool) -> Value {
+    let instructions = if expose_admin_tools {
+        format!("{SERVER_INSTRUCTIONS_CORE}{SERVER_INSTRUCTIONS_ADMIN_SUFFIX}")
+    } else {
+        SERVER_INSTRUCTIONS_CORE.to_string()
+    };
     json!({
         "protocolVersion": negotiate_protocol_version(requested_version),
         "capabilities": {
@@ -131,153 +152,84 @@ fn initialize_result(requested_version: Option<&str>) -> Value {
             "name": "haro-mem-mcp",
             "version": env!("CARGO_PKG_VERSION")
         },
-        "instructions": SERVER_INSTRUCTIONS
+        "instructions": instructions
     })
 }
 
-fn tool_definitions() -> Value {
-    json!({
-        "tools": [
-            {
-                "name": "haro_remember",
-                "description": "Proactively save durable long-term memories from raw text notes (`text`) or multi-turn dialogue (`turns`) with automatic atomic extraction and conflict resolution. Call this automatically—without waiting for the user to ask—when capturing complex discussions, multiple facts, or updates that may supersede earlier memories (e.g., architectural decisions, project milestones, user preferences, environment caveats, deadlines). Always pass `session_time` when known. For a single already-distilled non-conflicting fact, prefer `haro_remember_structured` (~1ms). Never store API keys, passwords, tokens, sensitive PII, or ephemeral scratch logs.",
-                "annotations": {
-                    "title": "Remember (Extract & Resolve)",
-                    "readOnlyHint": false,
-                    "destructiveHint": false,
-                    "idempotentHint": false,
-                    "openWorldHint": false
+fn tool_definitions(expose_admin_tools: bool) -> Value {
+    let mut tools = vec![
+        json!({
+            "name": "haro_recall",
+            "description": "Proactively search and retrieve relevant long-term memories across sessions. Call automatically at task start or whenever the user references past projects, preferences, decisions, deadlines, setup, or prior chats. Pass a focused query with key entities or topics.",
+            "annotations": {
+                "title": "Recall Long-Term Memory",
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "Focused question, topic, or entity cues describing which past memories to retrieve."
+                    }
                 },
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "turns": {
-                            "type": "array",
-                            "description": "Ordered list of conversation turns (recommended when capturing multi-turn discussions).",
-                            "items": {
-                                "type": "object",
-                                "properties": {
-                                    "role": { "type": "string", "description": "Speaker role (e.g. 'user', 'assistant', or speaker name)." },
-                                    "content": { "type": "string", "description": "Message text of this turn." }
-                                },
-                                "required": ["role", "content"]
-                            }
-                        },
-                        "text": {
-                            "type": "string",
-                            "description": "Shorthand single raw note containing one or more facts to extract (used when `turns` is omitted)."
-                        },
-                        "session_time": {
-                            "type": "string",
-                            "description": "Current or session timestamp (e.g. '2026-06-01 16:00') used to anchor relative dates like 'yesterday' or 'next month'."
-                        },
-                        "source_id": {
-                            "type": "string",
-                            "description": "Optional session/project/thread identifier linked to all extracted memories."
-                        },
-                        "max_memories": {
-                            "type": "integer",
-                            "description": "Maximum number of atomic memories to extract (default: 8)."
+                "required": ["query"]
+            }
+        }),
+        json!({
+            "name": "haro_remember",
+            "description": "Proactively save, update, merge, or forget long-term memories from `turns` or `text`. Autonomously recalls related memories to resolve updates, profile merges, or explicit user forget requests—no memory IDs needed. Include `session_time` when known. Never store secrets or PII.",
+            "annotations": {
+                "title": "Remember (Autonomous)",
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": false,
+                "openWorldHint": false
+            },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "turns": {
+                        "type": "array",
+                        "description": "Ordered list of conversation turns (recommended when capturing multi-turn discussions).",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "role": { "type": "string", "description": "Speaker role (e.g. 'user', 'assistant', or speaker name)." },
+                                "content": { "type": "string", "description": "Message text of this turn." }
+                            },
+                            "required": ["role", "content"]
                         }
+                    },
+                    "text": {
+                        "type": "string",
+                        "description": "Shorthand single raw note containing one or more facts, corrections, or forget requests (used when `turns` is omitted)."
+                    },
+                    "session_time": {
+                        "type": "string",
+                        "description": "Current or session timestamp (e.g. '2026-06-01 16:00') used to anchor relative dates like 'yesterday' or 'next month'."
+                    },
+                    "source_id": {
+                        "type": "string",
+                        "description": "Optional session/project/thread identifier linked to extracted memories."
+                    },
+                    "max_memories": {
+                        "type": "integer",
+                        "description": "Maximum number of atomic memories to extract (default: 8)."
                     }
                 }
-            },
-            {
-                "name": "haro_remember_structured",
-                "description": "Fast (~1ms, zero extra LLM call) proactive write for storing a single well-distilled long-term memory (`detail`, `summary`, `keywords`). Prefer this automatically during normal work—without waiting for the user to ask—whenever you learn one clear, durable, non-conflicting fact (e.g., a user preference, tool quirk, project convention, or workflow decision). Never store API keys, passwords, tokens, or sensitive PII.",
-                "annotations": {
-                    "title": "Remember Structured (Fast)",
-                    "readOnlyHint": false,
-                    "destructiveHint": false,
-                    "idempotentHint": false,
-                    "openWorldHint": false
-                },
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "detail": { "type": "string", "description": "Self-contained factual detail (avoid unresolved pronouns; include concrete names, paths, numbers, or dates)." },
-                        "summary": { "type": "string", "description": "Concise 1-2 sentence summary for fast screening." },
-                        "keywords": {
-                            "type": "array",
-                            "items": { "type": "string" },
-                            "description": "3-8 crisp, discriminative keywords (project names, tools, concepts, IDs) for semantic recall."
-                        },
-                        "memory_kind": {
-                            "type": "string",
-                            "enum": ["episodic", "profile"],
-                            "description": "Optional memory stream: 'profile' for enduring user/entity preferences, rules, constraints, or environment setups (stored in VRAM-cached profile blocks); 'episodic' (default) for dated events and logs."
-                        },
-                        "subject": {
-                            "type": "string",
-                            "description": "Optional canonical subject entity (e.g. 'user', 'haro-mem', or a person/project name). Defaults to 'user' when memory_kind='profile'."
-                        },
-                        "source_id": { "type": "string", "description": "Optional session, project, or document source ID." },
-                        "event_time": { "type": "string", "description": "Optional ISO or human-readable timestamp of when this fact occurred or was decided." }
-                    },
-                    "required": ["detail", "summary", "keywords"]
-                }
-            },
-            {
-                "name": "haro_recall",
-                "description": "Proactively search and retrieve relevant long-term memories across sessions. Call this automatically—without waiting for the user to ask—at the start of a task or whenever the user mentions past projects, preferences, decisions, deadlines, local machine setup, or prior conversations. Provide a focused query with key entities or topics to look up.",
-                "annotations": {
-                    "title": "Recall Long-Term Memory",
-                    "readOnlyHint": true,
-                    "destructiveHint": false,
-                    "idempotentHint": true,
-                    "openWorldHint": false
-                },
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "query": {
-                            "type": "string",
-                            "description": "Focused question, topic, or entity cues describing which past memories to retrieve."
-                        }
-                    },
-                    "required": ["query"]
-                }
-            },
-            {
-                "name": "haro_update",
-                "description": "Proactively update an existing memory by `memory_id` when the user corrects, revises, or changes a previously recalled fact, preference, or decision. Cleanly supersedes the outdated entry while keeping recall accurate.",
-                "annotations": {
-                    "title": "Update Memory",
-                    "readOnlyHint": false,
-                    "destructiveHint": false,
-                    "idempotentHint": false,
-                    "openWorldHint": false
-                },
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "memory_id": { "type": "integer", "description": "ID of the existing memory to supersede (obtained from `haro_recall`)." },
-                        "text": { "type": "string", "description": "Complete updated factual content replacing the old memory." }
-                    },
-                    "required": ["memory_id", "text"]
-                }
-            },
-            {
-                "name": "haro_forget",
-                "description": "Delete (tombstone) an outdated, incorrect, or user-revoked memory by `memory_id` so it is immediately excluded from all future recalls. Call proactively if a recalled memory is confirmed wrong or no longer wanted.",
-                "annotations": {
-                    "title": "Forget Memory",
-                    "readOnlyHint": false,
-                    "destructiveHint": true,
-                    "idempotentHint": true,
-                    "openWorldHint": false
-                },
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "memory_id": { "type": "integer", "description": "ID of the memory to delete (obtained from `haro_recall`)." }
-                    },
-                    "required": ["memory_id"]
-                }
-            },
-            {
+            }
+        }),
+    ];
+
+    if expose_admin_tools {
+        tools.extend([
+            json!({
                 "name": "haro_list",
-                "description": "Browse active long-term memories in reverse chronological order (newest first) with pagination. Automatically pulls remote Op-Logs when multi-device sync is enabled. Useful for reviewing recent memories, auditing memory hygiene, or finding memory IDs without knowing exact keywords.",
+                "description": "Browse active long-term memories in reverse chronological order (newest first) with pagination. Useful for auditing recent memories or inspecting stored entries.",
                 "annotations": {
                     "title": "List Recent Memories",
                     "readOnlyHint": true,
@@ -298,25 +250,10 @@ fn tool_definitions() -> Value {
                         }
                     }
                 }
-            },
-            {
-                "name": "haro_sync",
-                "description": "Explicitly run bidirectional multi-device Op-Log synchronization (pulls newly arrived remote inserts/tombstones and exports any unexported local operations). Safe no-op when `sync_dir` is not configured.",
-                "annotations": {
-                    "title": "Sync Multi-Device Op-Log",
-                    "readOnlyHint": false,
-                    "destructiveHint": false,
-                    "idempotentHint": true,
-                    "openWorldHint": false
-                },
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {}
-                }
-            },
-            {
+            }),
+            json!({
                 "name": "haro_stats",
-                "description": "Diagnostic tool: return memory store statistics (active memories, tombstones, keywords, summary blocks, capacity threshold). Call only when inspecting memory health or requested by the user.",
+                "description": "Diagnostic tool: return memory store statistics (active memories, tombstones, keywords, summary and profile blocks, capacity threshold).",
                 "annotations": {
                     "title": "Memory Store Stats",
                     "readOnlyHint": true,
@@ -328,10 +265,10 @@ fn tool_definitions() -> Value {
                     "type": "object",
                     "properties": {}
                 }
-            },
-            {
+            }),
+            json!({
                 "name": "haro_compact",
-                "description": "Maintenance tool: clean dead keywords and compact dirty summary blocks during idle time. Call only when requested by the user or when `haro_stats` indicates substantial tombstones or dead keywords.",
+                "description": "Maintenance tool: clean dead keywords and compact dirty summary or profile blocks during idle time. Call when requested or tombstones grow.",
                 "annotations": {
                     "title": "Compact Memory Store",
                     "readOnlyHint": false,
@@ -343,23 +280,69 @@ fn tool_definitions() -> Value {
                     "type": "object",
                     "properties": {}
                 }
-            }
-        ]
-    })
+            }),
+            json!({
+                "name": "haro_sync",
+                "description": "Run explicit bidirectional multi-device Op-Log synchronization (pulls remote inserts/tombstones and exports local ops). No-op if `sync_dir` is unset.",
+                "annotations": {
+                    "title": "Sync Multi-Device Op-Log",
+                    "readOnlyHint": false,
+                    "destructiveHint": false,
+                    "idempotentHint": true,
+                    "openWorldHint": false
+                },
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {}
+                }
+            }),
+        ]);
+    }
+
+    json!({ "tools": tools })
 }
 
-fn redact_url_for_log(raw: &str) -> String {
-    match reqwest::Url::parse(raw) {
-        Ok(mut parsed) => {
-            let _ = parsed.set_username("");
-            let _ = parsed.set_password(None);
-            parsed.set_query(None);
-            parsed.set_fragment(None);
-            parsed.into()
-        }
-        Err(_) => "<invalid-url>".to_string(),
+fn format_remember_mcp_result(res: &RememberResponse) -> Value {
+    let memories: Vec<Value> = res
+        .memories
+        .iter()
+        .map(|item| {
+            let m = &item.memory;
+            let mut obj = serde_json::Map::new();
+            obj.insert("id".into(), json!(m.id));
+            obj.insert("kind".into(), json!(m.memory_kind.as_str()));
+            if let Some(ref subj) = m.subject {
+                obj.insert("subject".into(), json!(subj));
+            }
+            if let Some(ref et) = m.event_time {
+                obj.insert("event_time".into(), json!(et));
+            }
+            obj.insert("summary".into(), json!(m.summary_content));
+            obj.insert("keywords".into(), json!(m.keywords));
+            Value::Object(obj)
+        })
+        .collect();
+
+    let mut out = serde_json::Map::new();
+    out.insert("stored_count".into(), json!(res.extracted_count));
+    out.insert("memories".into(), Value::Array(memories));
+    out.insert("superseded_ids".into(), json!(res.superseded_ids));
+    out.insert("forgotten_ids".into(), json!(res.forgotten_ids));
+    if !res.blocked_forget_ids.is_empty() {
+        out.insert("blocked_forget_ids".into(), json!(res.blocked_forget_ids));
+        out.insert(
+            "note".into(),
+            json!(
+                "Some forget/redact actions were blocked by safety guardrails (blast-radius cap or conflicting targets). Narrow the request or use the `haro` CLI for manual deletion."
+            ),
+        );
     }
+    out.insert("skipped_duplicates".into(), json!(res.skipped_duplicates));
+    out.insert("latency_ms".into(), json!(res.latency_ms));
+    Value::Object(out)
 }
+
+use haro_mem_mcp::config::redact_url_for_log;
 
 fn format_tool_error(msg: &str) -> String {
     let lower = msg.to_ascii_lowercase();
@@ -381,132 +364,131 @@ fn format_tool_error(msg: &str) -> String {
 }
 
 async fn handle_tool_call(engine: &HaroEngine, name: &str, args: &Value) -> Value {
+    const MAX_TURNS: usize = 200;
+    const MAX_TURN_BYTES: usize = 128 * 1024;
+    const MAX_QUERY_BYTES: usize = 8 * 1024;
+    const MAX_META_BYTES: usize = 256;
+    const MAX_MEMORIES_CAP: u64 = 64;
+
+    if !args.is_object() {
+        return tool_error_result("invalid `arguments`: expected JSON object");
+    }
+
     let result: std::result::Result<Value, String> = match name {
         "haro_remember" => {
             let mut turns: Vec<SessionTurn> = Vec::new();
-            if let Some(arr) = args["turns"].as_array().filter(|a| !a.is_empty()) {
+            if let Some(raw_turns) = args.get("turns").filter(|v| !v.is_null()) {
+                let Some(arr) = raw_turns.as_array() else {
+                    return tool_error_result("invalid `turns`: expected array of {role, content}");
+                };
+                if arr.len() > MAX_TURNS {
+                    return tool_error_result(&format!(
+                        "invalid `turns`: too many turns ({} > max {MAX_TURNS})",
+                        arr.len()
+                    ));
+                }
                 for (i, v) in arr.iter().enumerate() {
                     let Some(role) = v["role"].as_str().filter(|s| !s.trim().is_empty()) else {
                         return tool_error_result(&format!(
                             "invalid turns[{i}]: missing non-empty string `role`"
                         ));
                     };
+                    if role.len() > MAX_META_BYTES {
+                        return tool_error_result(&format!(
+                            "invalid turns[{i}]: `role` exceeds {MAX_META_BYTES} bytes"
+                        ));
+                    }
                     let Some(content) = v["content"].as_str().filter(|s| !s.trim().is_empty())
                     else {
                         return tool_error_result(&format!(
                             "invalid turns[{i}]: missing non-empty string `content`"
                         ));
                     };
+                    if content.len() > MAX_TURN_BYTES {
+                        return tool_error_result(&format!(
+                            "invalid turns[{i}]: `content` exceeds {MAX_TURN_BYTES} bytes"
+                        ));
+                    }
                     turns.push(SessionTurn {
                         role: role.to_string(),
                         content: content.to_string(),
                     });
                 }
-            } else if let Some(text) = args["text"].as_str().filter(|s| !s.trim().is_empty()) {
-                turns.push(SessionTurn {
-                    role: "user".to_string(),
-                    content: text.to_string(),
-                });
+            }
+            if turns.is_empty() {
+                if let Some(text) = args["text"].as_str().filter(|s| !s.trim().is_empty()) {
+                    if text.len() > MAX_TURN_BYTES {
+                        return tool_error_result(&format!(
+                            "invalid `text`: exceeds {MAX_TURN_BYTES} bytes"
+                        ));
+                    }
+                    turns.push(SessionTurn {
+                        role: "user".to_string(),
+                        content: text.to_string(),
+                    });
+                }
             }
 
             if turns.is_empty() {
                 Err("provide either non-empty `turns` (array of {role, content}) or `text` (string)".to_string())
             } else {
-                let req = RememberRequest {
-                    turns,
-                    session_time: args["session_time"]
-                        .as_str()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(|s| s.to_string()),
-                    source_id: args["source_id"]
-                        .as_str()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(|s| s.to_string()),
-                    max_memories: args["max_memories"].as_u64().map(|n| n as usize),
+                let session_time = match args.get("session_time") {
+                    None | Some(Value::Null) => Ok(None),
+                    Some(v) => match v.as_str() {
+                        Some(s) if s.len() <= MAX_META_BYTES => {
+                            Ok(Some(s.trim()).filter(|t| !t.is_empty()).map(str::to_string))
+                        }
+                        Some(_) => Err(format!("invalid `session_time`: exceeds {MAX_META_BYTES} bytes")),
+                        None => Err("invalid `session_time`: expected string".to_string()),
+                    },
                 };
-                engine
-                    .remember(&req)
-                    .await
-                    .map(|r| serde_json::to_value(r).unwrap_or_default())
-                    .map_err(|e| e.to_string())
-            }
-        }
-        "haro_remember_structured" => {
-            let detail = args["detail"].as_str().map(str::trim).filter(|s| !s.is_empty());
-            let summary = args["summary"].as_str().map(str::trim).filter(|s| !s.is_empty());
-            let keywords: Option<Vec<String>> = args["keywords"].as_array().map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
-                    .filter(|s| !s.is_empty())
-                    .collect()
-            });
-            let source_id = args["source_id"]
-                .as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            let event_time = args["event_time"]
-                .as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            let memory_kind = match args.get("memory_kind") {
-                None | Some(Value::Null) => Ok(MemoryKind::Episodic),
-                Some(v) => match v.as_str().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
-                    Some("episodic") => Ok(MemoryKind::Episodic),
-                    Some("profile") => Ok(MemoryKind::Profile),
-                    _ => Err(
-                        "invalid `memory_kind`: expected \"episodic\" or \"profile\"".to_string(),
-                    ),
-                },
-            };
-            let subject = match args.get("subject") {
-                None | Some(Value::Null) => Ok(None),
-                Some(v) => match v.as_str() {
-                    Some(s) => Ok(Some(s.trim()).filter(|s| !s.is_empty())),
-                    None => Err("invalid `subject`: expected string".to_string()),
-                },
-            };
-            match (detail, summary, keywords, memory_kind, subject) {
-                (_, _, _, Err(e), _) | (_, _, _, _, Err(e)) => Err(e),
-                (Some(d), Some(s), Some(kws), Ok(kind), Ok(subj)) if !kws.is_empty() => engine
-                    .remember_structured_typed(kind, subj, d, s, &kws, source_id, event_time)
-                    .map(|r| serde_json::to_value(r).unwrap_or_default())
-                    .map_err(|e| e.to_string()),
-                _ => Err(
-                    "missing or empty required parameters: non-empty detail, summary, and keywords"
-                        .to_string(),
-                ),
+                let source_id = match args.get("source_id") {
+                    None | Some(Value::Null) => Ok(None),
+                    Some(v) => match v.as_str() {
+                        Some(s) if s.len() <= MAX_META_BYTES => {
+                            Ok(Some(s.trim()).filter(|t| !t.is_empty()).map(str::to_string))
+                        }
+                        Some(_) => Err(format!("invalid `source_id`: exceeds {MAX_META_BYTES} bytes")),
+                        None => Err("invalid `source_id`: expected string".to_string()),
+                    },
+                };
+                let max_memories = match args.get("max_memories") {
+                    None | Some(Value::Null) => Ok(None),
+                    Some(v) => match v.as_u64() {
+                        Some(n) if (1..=MAX_MEMORIES_CAP).contains(&n) => Ok(Some(n as usize)),
+                        _ => Err(format!(
+                            "invalid `max_memories`: expected integer in 1..={MAX_MEMORIES_CAP}"
+                        )),
+                    },
+                };
+                match (session_time, source_id, max_memories) {
+                    (Ok(session_time), Ok(source_id), Ok(max_memories)) => {
+                        let req = RememberRequest {
+                            turns,
+                            session_time,
+                            source_id,
+                            max_memories,
+                        };
+                        engine
+                            .remember(&req)
+                            .await
+                            .map(|r| format_remember_mcp_result(&r))
+                            .map_err(|e| e.to_string())
+                    }
+                    (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => Err(e),
+                }
             }
         }
         "haro_recall" => match args["query"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
-            Some(query) => engine
-                .recall(query)
-                .await
-                .map(|r| serde_json::to_value(r).unwrap_or_default())
-                .map_err(|e| e.to_string()),
+            Some(query) if query.len() > MAX_QUERY_BYTES => {
+                Err(format!("invalid `query`: exceeds {MAX_QUERY_BYTES} bytes"))
+            }
+            Some(query) => match engine.recall(query).await {
+                Ok(r) => serde_json::to_value(r)
+                    .map_err(|e| format!("failed to serialize recall result: {e}")),
+                Err(e) => Err(e.to_string()),
+            },
             None => Err("missing or empty required string parameter: query".to_string()),
-        },
-        "haro_update" => match (
-            args["memory_id"].as_i64(),
-            args["text"].as_str().map(str::trim).filter(|s| !s.is_empty()),
-        ) {
-            (Some(mid), Some(text)) => engine
-                .update(mid, text)
-                .await
-                .map(|r| serde_json::to_value(r).unwrap_or_default())
-                .map_err(|e| e.to_string()),
-            _ => Err(
-                "missing or empty required parameters: memory_id (int), text (non-empty string)"
-                    .to_string(),
-            ),
-        },
-        "haro_forget" => match args["memory_id"].as_i64() {
-            Some(mid) => engine
-                .forget(mid)
-                .map(|deleted| json!({ "memory_id": mid, "tombstoned": deleted }))
-                .map_err(|e| e.to_string()),
-            None => Err("missing required integer parameter: memory_id".to_string()),
         },
         "haro_list" => {
             let limit = match args.get("limit") {
@@ -552,14 +534,16 @@ async fn handle_tool_call(engine: &HaroEngine, name: &str, args: &Value) -> Valu
                 })
             })
             .map_err(|e| e.to_string()),
-        "haro_stats" => engine
-            .stats()
-            .map(|s| serde_json::to_value(s).unwrap_or_default())
-            .map_err(|e| e.to_string()),
-        "haro_compact" => engine
-            .compact()
-            .map(|c| serde_json::to_value(c).unwrap_or_default())
-            .map_err(|e| e.to_string()),
+        "haro_stats" => match engine.stats() {
+            Ok(s) => serde_json::to_value(s)
+                .map_err(|e| format!("failed to serialize stats result: {e}")),
+            Err(e) => Err(e.to_string()),
+        },
+        "haro_compact" => match engine.compact() {
+            Ok(c) => serde_json::to_value(c)
+                .map_err(|e| format!("failed to serialize compact result: {e}")),
+            Err(e) => Err(e.to_string()),
+        },
         other => Err(format!("unknown tool: {other}")),
     };
 
@@ -610,6 +594,7 @@ async fn main() -> Result<()> {
         comparator = comparator.with_api_key(key);
     }
 
+    let expose_admin_tools = resolved.expose_admin_tools;
     let engine = Arc::new(HaroEngine::open(
         &resolved.db,
         resolved.core_cfg,
@@ -631,20 +616,82 @@ async fn main() -> Result<()> {
         "disabled"
     };
     eprintln!(
-        "haro-mcp listening on stdio (config={}, db={}, sync={}, endpoint={}, model={})",
+        "haro-mcp listening on stdio (config={}, db={}, sync={}, admin_tools={}, endpoint={}, model={})",
         cfg_label,
         resolved.db.display(),
         sync_label,
+        expose_admin_tools,
         redact_url_for_log(&resolved.base_url),
         resolved.compare_model
     );
 
+    const MAX_STDIN_FRAME_BYTES: usize = 4 * 1024 * 1024;
+    const MAX_CONCURRENT_TOOL_CALLS: usize = 16;
+
     let stdin = tokio::io::stdin();
     let stdout = Arc::new(Mutex::new(tokio::io::stdout()));
-    let mut lines = BufReader::new(stdin).lines();
+    let mut reader = BufReader::new(stdin);
     let mut inflight: JoinSet<()> = JoinSet::new();
+    let concurrency_sem = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_TOOL_CALLS));
 
-    while let Some(line) = lines.next_line().await? {
+    loop {
+        let mut raw_buf: Vec<u8> = Vec::new();
+        let mut oversized = false;
+        let mut eof = false;
+        loop {
+            let chunk = reader.fill_buf().await?;
+            if chunk.is_empty() {
+                eof = true;
+                break;
+            }
+            if let Some(nl_pos) = chunk.iter().position(|&b| b == b'\n') {
+                if !oversized {
+                    if raw_buf.len() + nl_pos <= MAX_STDIN_FRAME_BYTES {
+                        raw_buf.extend_from_slice(&chunk[..nl_pos]);
+                    } else {
+                        oversized = true;
+                        raw_buf.clear();
+                    }
+                }
+                reader.consume(nl_pos + 1);
+                break;
+            } else {
+                let n = chunk.len();
+                if !oversized {
+                    if raw_buf.len() + n <= MAX_STDIN_FRAME_BYTES {
+                        raw_buf.extend_from_slice(chunk);
+                    } else {
+                        oversized = true;
+                        raw_buf.clear();
+                    }
+                }
+                reader.consume(n);
+            }
+        }
+        if eof && raw_buf.is_empty() && !oversized {
+            break;
+        }
+        if oversized {
+            let err_resp = json!({
+                "jsonrpc": "2.0",
+                "id": null,
+                "error": { "code": -32600, "message": format!("Invalid Request: frame exceeds {MAX_STDIN_FRAME_BYTES} bytes") }
+            });
+            write_json_line(&stdout, &err_resp).await?;
+            continue;
+        }
+        let line = match String::from_utf8(raw_buf) {
+            Ok(s) => s,
+            Err(_) => {
+                let err_resp = json!({
+                    "jsonrpc": "2.0",
+                    "id": null,
+                    "error": { "code": -32700, "message": "Parse error: invalid UTF-8 frame" }
+                });
+                write_json_line(&stdout, &err_resp).await?;
+                continue;
+            }
+        };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -728,7 +775,7 @@ async fn main() -> Result<()> {
                 let resp = json!({
                     "jsonrpc": "2.0",
                     "id": id,
-                    "result": initialize_result(req_ver)
+                    "result": initialize_result(req_ver, expose_admin_tools)
                 });
                 write_json_line(&stdout, &resp).await?;
             }
@@ -744,7 +791,7 @@ async fn main() -> Result<()> {
                 let resp = json!({
                     "jsonrpc": "2.0",
                     "id": id,
-                    "result": tool_definitions()
+                    "result": tool_definitions(expose_admin_tools)
                 });
                 write_json_line(&stdout, &resp).await?;
             }
@@ -758,21 +805,37 @@ async fn main() -> Result<()> {
                     write_json_line(&stdout, &err_resp).await?;
                     continue;
                 };
-                if !KNOWN_TOOLS.contains(&tool_name) {
+                if let Err(err_msg) = validate_tool_access(tool_name, expose_admin_tools) {
                     let err_resp = json!({
                         "jsonrpc": "2.0",
                         "id": id,
-                        "error": { "code": -32602, "message": format!("Invalid params: unknown tool `{tool_name}`") }
+                        "error": { "code": -32602, "message": err_msg }
                     });
                     write_json_line(&stdout, &err_resp).await?;
                     continue;
                 }
+                let permit = match concurrency_sem.clone().try_acquire_owned() {
+                    Ok(p) => p,
+                    Err(_) => {
+                        let err_resp = json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": {
+                                "code": -32000,
+                                "message": "Server busy: too many concurrent tool calls"
+                            }
+                        });
+                        write_json_line(&stdout, &err_resp).await?;
+                        continue;
+                    }
+                };
                 let tool_name = tool_name.to_string();
                 let tool_args = params.get("arguments").cloned().unwrap_or(json!({}));
                 let engine_c = engine.clone();
                 let stdout_c = stdout.clone();
-                // Execute tool call concurrently so `ping` heartbeats and parallel tool calls never block
+                // Execute tool call concurrently (strictly bounded before spawn) so `ping` heartbeats never block
                 inflight.spawn(async move {
+                    let _permit = permit;
                     let call_result = handle_tool_call(&engine_c, &tool_name, &tool_args).await;
                     let resp = json!({
                         "jsonrpc": "2.0",
@@ -844,42 +907,108 @@ mod tests {
     }
 
     #[test]
-    fn mcp_tool_definitions_expose_all_known_tools() {
-        let defs = tool_definitions();
-        let names: Vec<&str> = defs["tools"]
-            .as_array()
-            .unwrap()
+    fn mcp_tool_definitions_default_two_tools_vs_admin_six_tools_and_length_caps() {
+        // 1. Default mode exposes ONLY 2 autonomous tools: haro_recall & haro_remember
+        let default_defs = tool_definitions(false);
+        let default_tools = default_defs["tools"].as_array().unwrap();
+        let default_names: Vec<&str> = default_tools
             .iter()
             .filter_map(|t| t["name"].as_str())
             .collect();
-        assert_eq!(names, KNOWN_TOOLS);
+        assert_eq!(default_names, CORE_TOOLS);
+        assert_eq!(default_names.len(), 2);
 
-        // Ensure proactive usage guidance, protocol negotiation & MCP annotations are present
-        let init_new = initialize_result(Some("2025-03-26"));
+        // 2. Admin mode exposes 2 core + 4 admin tools = 6 tools (zero removed CRUD tools)
+        let admin_defs = tool_definitions(true);
+        let admin_tools = admin_defs["tools"].as_array().unwrap();
+        let admin_names: Vec<&str> = admin_tools
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert_eq!(
+            admin_names,
+            vec![
+                "haro_recall",
+                "haro_remember",
+                "haro_list",
+                "haro_stats",
+                "haro_compact",
+                "haro_sync"
+            ]
+        );
+        for removed in REMOVED_CRUD_TOOLS {
+            assert!(!admin_names.contains(removed));
+        }
+
+        // 3. Every exposed tool description MUST be <= 300 chars (OpenMinis / compact client cap)
+        for tool in admin_tools {
+            let name = tool["name"].as_str().unwrap();
+            let desc = tool["description"].as_str().unwrap();
+            assert!(
+                desc.chars().count() <= 300,
+                "tool `{name}` description exceeds 300 chars ({} chars): {desc}",
+                desc.chars().count()
+            );
+        }
+
+        // 4. Annotations: haro_recall readOnlyHint=true, haro_remember destructiveHint=false
+        let recall_tool = default_tools
+            .iter()
+            .find(|t| t["name"] == "haro_recall")
+            .unwrap();
+        assert_eq!(recall_tool["annotations"]["readOnlyHint"], true);
+        let remember_tool = default_tools
+            .iter()
+            .find(|t| t["name"] == "haro_remember")
+            .unwrap();
+        assert_eq!(remember_tool["annotations"]["destructiveHint"], false);
+
+        // 5. Protocol negotiation & initialize instructions (default vs admin)
+        let init_new = initialize_result(Some("2025-03-26"), false);
         assert_eq!(init_new["protocolVersion"], "2025-03-26");
-        let init_legacy = initialize_result(Some("2024-11-05"));
+        let init_legacy = initialize_result(Some("2024-11-05"), false);
         assert_eq!(init_legacy["protocolVersion"], "2024-11-05");
         let instructions = init_new["instructions"].as_str().unwrap();
         assert!(instructions.contains("PROACTIVE RECALL"));
-        assert!(instructions.contains("PROACTIVE REMEMBER"));
+        assert!(instructions.contains("AUTONOMOUS REMEMBER"));
         assert!(instructions.contains("NEVER store secrets"));
+        assert!(!instructions.contains("ADMIN / OPS TOOLS"));
 
-        let tools = defs["tools"].as_array().unwrap();
-        let recall_tool = tools.iter().find(|t| t["name"] == "haro_recall").unwrap();
-        assert_eq!(recall_tool["annotations"]["readOnlyHint"], true);
-        assert!(recall_tool["description"]
+        let init_admin = initialize_result(Some("2025-03-26"), true);
+        assert!(init_admin["instructions"]
             .as_str()
             .unwrap()
-            .contains("Proactively"));
+            .contains("ADMIN / OPS TOOLS"));
+
+        // 6. Access control gate (`validate_tool_access`) returns actionable redirect messages
+        assert!(validate_tool_access("haro_recall", false).is_ok());
+        assert!(validate_tool_access("haro_remember", false).is_ok());
+        for removed in REMOVED_CRUD_TOOLS {
+            let err_default = validate_tool_access(removed, false).unwrap_err();
+            assert!(err_default.contains("removed in HaroMemory v0.5+"));
+            assert!(err_default.contains("haro_remember"));
+            let err_admin = validate_tool_access(removed, true).unwrap_err();
+            assert!(err_admin.contains("removed in HaroMemory v0.5+"));
+        }
+        for admin in ADMIN_TOOLS {
+            let err = validate_tool_access(admin, false).unwrap_err();
+            assert!(err.contains("disabled by default"));
+            assert!(err.contains("expose_admin_tools"));
+            assert!(validate_tool_access(admin, true).is_ok());
+        }
+        let err_unknown = validate_tool_access("haro_does_not_exist", true).unwrap_err();
+        assert!(err_unknown.contains("unknown tool"));
     }
 
     #[tokio::test]
-    async fn mcp_tool_lifecycle_and_invalid_argument_guards() {
+    async fn mcp_tool_lifecycle_compact_projection_and_invalid_argument_guards() {
+        use haro_mem_core::{MemoryKind, MemoryRecord, MemoryStatus, StoredMemory};
+
         let mock = Arc::new(DummyMcpBackend);
         let engine =
             HaroEngine::in_memory(HaroConfig::default(), mock.clone(), mock.clone()).unwrap();
 
-        // 1. haro_remember with multi-turn `turns`
+        // 1. haro_remember with multi-turn `turns` returns compact JSON projection
         let r1 = handle_tool_call(
             &engine,
             "haro_remember",
@@ -891,7 +1020,23 @@ mod tests {
         )
         .await;
         assert_eq!(r1["isError"], false);
-        assert!(r1["content"][0]["text"].as_str().unwrap().contains("Neovim"));
+        let r1_json: Value =
+            serde_json::from_str(r1["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(r1_json["stored_count"], 1);
+        assert_eq!(r1_json["memories"][0]["kind"], "episodic");
+        assert!(r1_json["memories"][0]["summary"]
+            .as_str()
+            .unwrap()
+            .contains("Neovim"));
+        assert!(
+            r1_json["memories"][0].get("subject").is_none(),
+            "null subject must be omitted in compact MCP projection"
+        );
+        assert!(
+            r1_json.get("blocked_forget_ids").is_none() && r1_json.get("note").is_none(),
+            "empty blocked_forget_ids and note must be omitted"
+        );
+        assert!(r1_json["memories"][0].get("detail_content").is_none());
 
         // 1b. haro_remember with single `text` shorthand
         let r1b = handle_tool_call(
@@ -905,46 +1050,53 @@ mod tests {
         .await;
         assert_eq!(r1b["isError"], false);
 
-        // 2. haro_remember_structured with metadata
-        let r2 = handle_tool_call(
-            &engine,
-            "haro_remember_structured",
-            &json!({
-                "detail": "Rust workspace uses Apache-2.0.",
-                "summary": "Haro uses Apache-2.0 license.",
-                "keywords": ["Rust", "Apache-2.0"],
-                "source_id": "doc_license",
-                "event_time": "2026-06-01"
-            }),
-        )
-        .await;
-        assert_eq!(r2["isError"], false);
+        // 1c. Compact projection with blocked_forget_ids adds actionable note + preserves subject/event_time
+        let synth_resp = RememberResponse {
+            extracted_count: 1,
+            memories: vec![StoredMemory {
+                memory: MemoryRecord {
+                    id: 7,
+                    uuid: "u-7".into(),
+                    namespace: "default".into(),
+                    memory_kind: MemoryKind::Profile,
+                    subject: Some("user".into()),
+                    detail_content: "Long detail omitted".into(),
+                    detail_tokens: 10,
+                    summary_content: "Prefers Rust.".into(),
+                    summary_tokens: 4,
+                    keywords: vec!["Rust".into()],
+                    summary_block_id: 1,
+                    source_id: None,
+                    event_time: Some("2026-06-01".into()),
+                    status: MemoryStatus::Active,
+                    access_count: 0,
+                    created_at: 1,
+                    updated_at: 1,
+                },
+                new_keywords_appended: vec![],
+                keyword_prefix_mutated: false,
+                sealed_summary_block_id: None,
+                latency_ms: 1,
+            }],
+            superseded_ids: vec![],
+            forgotten_ids: vec![],
+            blocked_forget_ids: vec![1, 2, 3, 4],
+            skipped_duplicates: 0,
+            total_new_keywords: 0,
+            latency_ms: 12,
+        };
+        let compact = format_remember_mcp_result(&synth_resp);
+        assert_eq!(compact["memories"][0]["subject"], "user");
+        assert_eq!(compact["memories"][0]["event_time"], "2026-06-01");
+        assert_eq!(compact["blocked_forget_ids"], json!([1, 2, 3, 4]));
+        assert!(compact["note"].as_str().unwrap().contains("guardrails"));
 
-        // 3. haro_recall
+        // 2. haro_recall
         let r3 = handle_tool_call(&engine, "haro_recall", &json!({"query": "editor?"})).await;
         assert_eq!(r3["isError"], false);
         assert!(r3["content"][0]["text"].as_str().unwrap().contains("Neovim"));
 
-        // 3b. haro_update supersedes an existing memory cleanly
-        let up = handle_tool_call(
-            &engine,
-            "haro_update",
-            &json!({
-                "memory_id": 1,
-                "text": "User switched editor to Helix."
-            }),
-        )
-        .await;
-        assert_eq!(up["isError"], false);
-        let up_json: Value =
-            serde_json::from_str(up["content"][0]["text"].as_str().unwrap()).unwrap();
-        assert_eq!(up_json["superseded_ids"], json!([1]));
-        assert!(
-            up_json["memories"][0]["memory"]["id"].as_i64().unwrap() > 1,
-            "haro_update must insert a superseding memory record"
-        );
-
-        // 4. haro_list, haro_sync, haro_stats, haro_forget, haro_compact
+        // 3. Admin tools (when enabled): haro_list, haro_sync, haro_stats, haro_compact
         let ls = handle_tool_call(&engine, "haro_list", &json!({"limit": 2, "offset": 0})).await;
         assert_eq!(ls["isError"], false);
         let ls_json: Value =
@@ -963,18 +1115,16 @@ mod tests {
         let st = handle_tool_call(&engine, "haro_stats", &json!({})).await;
         assert_eq!(st["isError"], false);
         let st_text = st["content"][0]["text"].as_str().unwrap();
-        assert!(st_text.contains("\"active_memories\": 3"));
-        assert!(st_text.contains("\"tombstoned_memories\": 1"));
-
-        let fg = handle_tool_call(&engine, "haro_forget", &json!({"memory_id": 2})).await;
-        assert_eq!(fg["isError"], false);
-        assert!(fg["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains("\"tombstoned\": true"));
+        assert!(st_text.contains("\"active_memories\": 2"));
 
         let cp = handle_tool_call(&engine, "haro_compact", &json!({})).await;
         assert_eq!(cp["isError"], false);
+
+        // 4. Removed CRUD tools fail cleanly even if passed directly to handle_tool_call
+        for removed in REMOVED_CRUD_TOOLS {
+            let err = handle_tool_call(&engine, removed, &json!({})).await;
+            assert_eq!(err["isError"], true);
+        }
 
         // 5. Invalid/missing/empty args return isError=true cleanly (never panic!)
         let err_list_zero = handle_tool_call(&engine, "haro_list", &json!({"limit": 0})).await;
@@ -1003,27 +1153,8 @@ mod tests {
         .await;
         assert_eq!(err_turn_content["isError"], true);
 
-        let err_struct = handle_tool_call(
-            &engine,
-            "haro_remember_structured",
-            &json!({"detail": "", "summary": "x", "keywords": []}),
-        )
-        .await;
-        assert_eq!(err_struct["isError"], true);
-
         let err_recall = handle_tool_call(&engine, "haro_recall", &json!({"query": "   "})).await;
         assert_eq!(err_recall["isError"], true);
-
-        let err_update_id =
-            handle_tool_call(&engine, "haro_update", &json!({"text": "updated"})).await;
-        assert_eq!(err_update_id["isError"], true);
-
-        let err_update_text =
-            handle_tool_call(&engine, "haro_update", &json!({"memory_id": 1, "text": "  "})).await;
-        assert_eq!(err_update_text["isError"], true);
-
-        let err_forget = handle_tool_call(&engine, "haro_forget", &json!({})).await;
-        assert_eq!(err_forget["isError"], true);
     }
 
     #[test]
@@ -1318,67 +1449,76 @@ mod tests {
             resolve_config_with(&empty_overrides, &cfg_path, no_env).unwrap_err()
         );
         assert!(err_small.contains("must be >= 256 tokens"));
-        let _ = std::fs::remove_file(&cfg_path);
 
-        // 3. MCP `haro_remember_structured` supports `memory_kind: "profile"` + `subject` and rejects invalid values
-        let mock = Arc::new(DummyMcpBackend);
-        let engine = HaroEngine::in_memory(
-            haro_mem_core::HaroConfig::default(),
-            mock.clone(),
-            mock,
+        // v0.5 optional config knobs + autonomous write recall + expose_admin_tools precedence
+        std::fs::write(
+            &cfg_path,
+            r#"{
+                "base_url": "http://127.0.0.1:8000/v1",
+                "max_aggregation_sweep_blocks": 4,
+                "aggregation_min_confidence": 0.62,
+                "enable_write_semantic_recall": false,
+                "max_forget_per_call": 5,
+                "expose_admin_tools": true
+            }"#,
         )
         .unwrap();
-        let ok_res = handle_tool_call(
-            &engine,
-            "haro_remember_structured",
-            &json!({
-                "detail": "User prefers concise Chinese responses.",
-                "summary": "Prefers concise Chinese replies.",
-                "keywords": ["Chinese", "concise"],
-                "memory_kind": "profile",
-                "subject": "me"
-            }),
-        )
-        .await;
-        assert_eq!(ok_res["isError"], false);
-        let txt = ok_res["content"][0]["text"].as_str().unwrap();
-        let parsed: Value = serde_json::from_str(txt).unwrap();
-        assert_eq!(parsed["memory"]["memory_kind"], "profile");
-        assert_eq!(parsed["memory"]["subject"], "user");
+        let resolved_v05 = resolve_config_with(&empty_overrides, &cfg_path, no_env).unwrap();
+        assert_eq!(resolved_v05.core_cfg.max_aggregation_sweep_blocks, 4);
+        assert!((resolved_v05.core_cfg.aggregation_min_confidence - 0.62).abs() < 1e-6);
+        assert!(!resolved_v05.core_cfg.enable_write_semantic_recall);
+        assert_eq!(resolved_v05.core_cfg.max_forget_per_call, 5);
+        assert!(resolved_v05.expose_admin_tools);
 
-        let bad_kind = handle_tool_call(
-            &engine,
-            "haro_remember_structured",
-            &json!({
-                "detail": "Detail",
-                "summary": "Summary",
-                "keywords": ["k"],
-                "memory_kind": "bogus"
-            }),
-        )
-        .await;
-        assert_eq!(bad_kind["isError"], true);
-        assert!(bad_kind["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains("invalid `memory_kind`"));
+        // Precedence: CLI > config.json > env > false
+        let cli_false = ConfigOverrides {
+            expose_admin_tools: Some(false),
+            ..Default::default()
+        };
+        let resolved_cli_override = resolve_config_with(&cli_false, &cfg_path, |k| {
+            if k == "HARO_EXPOSE_ADMIN_TOOLS" {
+                Some("true".into())
+            } else {
+                None
+            }
+        })
+        .unwrap();
+        assert!(!resolved_cli_override.expose_admin_tools);
 
-        let bad_subj = handle_tool_call(
-            &engine,
-            "haro_remember_structured",
-            &json!({
-                "detail": "Detail",
-                "summary": "Summary",
-                "keywords": ["k"],
-                "memory_kind": "profile",
-                "subject": 123
-            }),
-        )
-        .await;
-        assert_eq!(bad_subj["isError"], true);
-        assert!(bad_subj["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains("invalid `subject`"));
+        let missing_path = cfg_path.with_extension("missing.json");
+        let resolved_env_admin = resolve_config_with(&empty_overrides, &missing_path, |k| {
+            if k == "HARO_EXPOSE_ADMIN_TOOLS" {
+                Some("true".into())
+            } else {
+                None
+            }
+        })
+        .unwrap();
+        assert!(resolved_env_admin.expose_admin_tools);
+
+        let err_env_admin = resolve_config_with(&empty_overrides, &missing_path, |k| {
+            if k == "HARO_EXPOSE_ADMIN_TOOLS" {
+                Some("maybe".into())
+            } else {
+                None
+            }
+        })
+        .unwrap_err();
+        assert!(format!("{err_env_admin:#}").contains("HARO_EXPOSE_ADMIN_TOOLS"));
+
+        // CLI flag `--expose-admin-tools` parses both bare flag and explicit boolean
+        let parsed_bare = Args::try_parse_from(["haro-mcp", "--expose-admin-tools"]).unwrap();
+        assert_eq!(parsed_bare.expose_admin_tools, Some(true));
+        let parsed_false =
+            Args::try_parse_from(["haro-mcp", "--expose-admin-tools=false"]).unwrap();
+        assert_eq!(parsed_false.expose_admin_tools, Some(false));
+
+        std::fs::write(&cfg_path, r#"{"aggregation_min_confidence": 1.5}"#).unwrap();
+        let err_conf = format!(
+            "{:#}",
+            resolve_config_with(&empty_overrides, &cfg_path, no_env).unwrap_err()
+        );
+        assert!(err_conf.contains("aggregation_min_confidence"));
+        let _ = std::fs::remove_file(&cfg_path);
     }
 }

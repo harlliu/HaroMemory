@@ -32,10 +32,15 @@ pub struct HaroFileConfig {
     pub profile_scan_policy: Option<ProfileScanPolicy>,
     pub parallel_profile_scan: Option<bool>,
     pub max_profile_blocks_per_recall: Option<usize>,
+    pub max_aggregation_sweep_blocks: Option<usize>,
+    pub aggregation_min_confidence: Option<f32>,
     pub max_output_tokens: Option<usize>,
     pub enable_conflict_resolution: Option<bool>,
+    pub enable_write_semantic_recall: Option<bool>,
+    pub max_forget_per_call: Option<usize>,
     pub enable_multihop_recall: Option<bool>,
     pub expand_session_siblings: Option<bool>,
+    pub expose_admin_tools: Option<bool>,
     pub sync_dir: Option<String>,
     pub device_id: Option<String>,
 }
@@ -44,7 +49,7 @@ impl fmt::Debug for HaroFileConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("HaroFileConfig")
             .field("db", &self.db)
-            .field("base_url", &self.base_url)
+            .field("base_url", &self.base_url.as_deref().map(redact_url_for_log))
             .field("api_key", &redacted_opt(&self.api_key))
             .field("writer_model", &self.writer_model)
             .field("compare_model", &self.compare_model)
@@ -59,10 +64,18 @@ impl fmt::Debug for HaroFileConfig {
             .field("profile_scan_policy", &self.profile_scan_policy)
             .field("parallel_profile_scan", &self.parallel_profile_scan)
             .field("max_profile_blocks_per_recall", &self.max_profile_blocks_per_recall)
+            .field("max_aggregation_sweep_blocks", &self.max_aggregation_sweep_blocks)
+            .field("aggregation_min_confidence", &self.aggregation_min_confidence)
             .field("max_output_tokens", &self.max_output_tokens)
             .field("enable_conflict_resolution", &self.enable_conflict_resolution)
+            .field(
+                "enable_write_semantic_recall",
+                &self.enable_write_semantic_recall,
+            )
+            .field("max_forget_per_call", &self.max_forget_per_call)
             .field("enable_multihop_recall", &self.enable_multihop_recall)
             .field("expand_session_siblings", &self.expand_session_siblings)
+            .field("expose_admin_tools", &self.expose_admin_tools)
             .field("sync_dir", &self.sync_dir)
             .field("device_id", &self.device_id)
             .finish()
@@ -81,6 +94,7 @@ pub struct ConfigOverrides {
     pub namespace: Option<String>,
     pub fallback_mode: Option<String>,
     pub disable_thinking: Option<bool>,
+    pub expose_admin_tools: Option<bool>,
     pub sync_dir: Option<String>,
     pub device_id: Option<String>,
 }
@@ -90,13 +104,14 @@ impl fmt::Debug for ConfigOverrides {
         f.debug_struct("ConfigOverrides")
             .field("config", &self.config)
             .field("db", &self.db)
-            .field("base_url", &self.base_url)
+            .field("base_url", &self.base_url.as_deref().map(redact_url_for_log))
             .field("api_key", &redacted_opt(&self.api_key))
             .field("writer_model", &self.writer_model)
             .field("compare_model", &self.compare_model)
             .field("namespace", &self.namespace)
             .field("fallback_mode", &self.fallback_mode)
             .field("disable_thinking", &self.disable_thinking)
+            .field("expose_admin_tools", &self.expose_admin_tools)
             .field("sync_dir", &self.sync_dir)
             .field("device_id", &self.device_id)
             .finish()
@@ -120,7 +135,21 @@ pub struct ResolvedHaroConfig {
     pub writer_model: String,
     pub compare_model: String,
     pub disable_thinking: bool,
+    pub expose_admin_tools: bool,
     pub core_cfg: HaroConfig,
+}
+
+pub fn redact_url_for_log(raw: &str) -> String {
+    match reqwest::Url::parse(raw) {
+        Ok(mut parsed) => {
+            let _ = parsed.set_username("");
+            let _ = parsed.set_password(None);
+            parsed.set_query(None);
+            parsed.set_fragment(None);
+            parsed.into()
+        }
+        Err(_) => "<invalid-url>".to_string(),
+    }
 }
 
 impl fmt::Debug for ResolvedHaroConfig {
@@ -128,11 +157,12 @@ impl fmt::Debug for ResolvedHaroConfig {
         f.debug_struct("ResolvedHaroConfig")
             .field("loaded_config_path", &self.loaded_config_path)
             .field("db", &self.db)
-            .field("base_url", &self.base_url)
+            .field("base_url", &redact_url_for_log(&self.base_url))
             .field("api_key", &redacted_opt(&self.api_key))
             .field("writer_model", &self.writer_model)
             .field("compare_model", &self.compare_model)
             .field("disable_thinking", &self.disable_thinking)
+            .field("expose_admin_tools", &self.expose_admin_tools)
             .field("core_cfg", &self.core_cfg)
             .finish()
     }
@@ -364,10 +394,43 @@ where
         .or(env_disable_thinking)
         .unwrap_or(true);
 
+    let env_expose_admin_tools = match get_env("HARO_EXPOSE_ADMIN_TOOLS") {
+        Some(raw) => match parse_env_bool(&raw) {
+            Some(b) => Some(b),
+            None => anyhow::bail!(
+                "Invalid `HARO_EXPOSE_ADMIN_TOOLS` value ({raw:?}): expected true/false/1/0/yes/no/on/off."
+            ),
+        },
+        None => None,
+    };
+    let expose_admin_tools = overrides
+        .expose_admin_tools
+        .or(file_cfg.expose_admin_tools)
+        .or(env_expose_admin_tools)
+        .unwrap_or(false);
+
     // Friendly upfront validation so misconfigurations fail fast with clear fix hints
-    if !(base_url.starts_with("http://") || base_url.starts_with("https://")) {
+    let parsed_base_url = reqwest::Url::parse(&base_url).ok();
+    let valid_base_url = parsed_base_url.as_ref().is_some_and(|u| {
+        (u.scheme() == "http" || u.scheme() == "https") && u.host_str().is_some()
+    });
+    if !valid_base_url {
         anyhow::bail!(
-            "Invalid `base_url` ({base_url:?}) in {base_url_src}: must start with `http://` or `https://` (e.g. `http://127.0.0.1:8000/v1`)."
+            "Invalid `base_url` ({:?}) in {base_url_src}: must start with `http://` or `https://` and include a valid host (e.g. `http://127.0.0.1:8000/v1`).",
+            redact_url_for_log(&base_url)
+        );
+    }
+    if let Some(ref key) = api_key {
+        if key.chars().any(|c| c.is_control()) {
+            anyhow::bail!("Invalid `api_key`: must not contain ASCII control characters.");
+        }
+    }
+    if namespace.len() > 128
+        || namespace.contains("::")
+        || namespace.chars().any(|c| c.is_control())
+    {
+        anyhow::bail!(
+            "Invalid `namespace`: must be <= 128 bytes, contain no control characters, and not contain '::'."
         );
     }
     if fallback_mode != "full" && fallback_mode != "early-stop" {
@@ -383,17 +446,43 @@ where
         ("profile_block_token_limit", file_cfg.profile_block_token_limit),
     ] {
         if let Some(n) = val {
-            if n < 256 {
+            if !(256..=10_000_000).contains(&n) {
                 anyhow::bail!(
-                    "Invalid `{field}` ({n}) in {cfg_source}: must be >= 256 tokens."
+                    "Invalid `{field}` ({n}) in {cfg_source}: must be >= 256 tokens (and <= 10000000)."
                 );
             }
+        }
+    }
+    if let Some(n) = file_cfg.max_forget_per_call {
+        if n > 32 {
+            anyhow::bail!("Invalid `max_forget_per_call` ({n}) in {cfg_source}: must be <= 32.");
+        }
+    }
+    if let Some(n) = file_cfg.max_profile_blocks_per_recall {
+        if n > 64 {
+            anyhow::bail!(
+                "Invalid `max_profile_blocks_per_recall` ({n}) in {cfg_source}: must be <= 64."
+            );
+        }
+    }
+    if let Some(n) = file_cfg.max_aggregation_sweep_blocks {
+        if n > 64 {
+            anyhow::bail!(
+                "Invalid `max_aggregation_sweep_blocks` ({n}) in {cfg_source}: must be <= 64."
+            );
         }
     }
     if let Some(n) = file_cfg.max_output_tokens {
         if !(512..=1_048_576).contains(&n) {
             anyhow::bail!(
                 "Invalid `max_output_tokens` ({n}) in {cfg_source}: must be between 512 and 1048576 tokens."
+            );
+        }
+    }
+    if let Some(v) = file_cfg.aggregation_min_confidence {
+        if !v.is_finite() || !(0.0..=1.0).contains(&v) {
+            anyhow::bail!(
+                "Invalid `aggregation_min_confidence` ({v}) in {cfg_source}: must be a finite number in [0.0, 1.0]."
             );
         }
     }
@@ -430,11 +519,23 @@ where
     if let Some(n) = file_cfg.max_profile_blocks_per_recall {
         core_cfg.max_profile_blocks_per_recall = n;
     }
+    if let Some(n) = file_cfg.max_aggregation_sweep_blocks {
+        core_cfg.max_aggregation_sweep_blocks = n;
+    }
+    if let Some(v) = file_cfg.aggregation_min_confidence {
+        core_cfg.aggregation_min_confidence = v;
+    }
     if let Some(m) = file_cfg.max_output_tokens {
         core_cfg.max_output_tokens = m;
     }
     if let Some(v) = file_cfg.enable_conflict_resolution {
         core_cfg.enable_conflict_resolution = v;
+    }
+    if let Some(v) = file_cfg.enable_write_semantic_recall {
+        core_cfg.enable_write_semantic_recall = v;
+    }
+    if let Some(n) = file_cfg.max_forget_per_call {
+        core_cfg.max_forget_per_call = n;
     }
     if let Some(v) = file_cfg.enable_multihop_recall {
         core_cfg.enable_multihop_recall = v;
@@ -460,6 +561,7 @@ where
         writer_model,
         compare_model,
         disable_thinking,
+        expose_admin_tools,
         core_cfg,
     })
 }

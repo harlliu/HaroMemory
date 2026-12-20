@@ -60,7 +60,7 @@ if [ -n "${HARO_VERSION:-}" ]; then
     *)  VERSION="v${VERSION}" ;;
   esac
 else
-  LATEST_URL="$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/${REPO}/releases/latest")"
+  LATEST_URL="$(curl --proto '=https' --tlsv1.2 -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/${REPO}/releases/latest")"
   LATEST_URL="${LATEST_URL%%\#*}"
   LATEST_URL="${LATEST_URL%%\?*}"
   LATEST_URL="${LATEST_URL%/}"
@@ -98,8 +98,8 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 printf 'Installing HaroMemory %s (%s)...\n' "$VERSION" "$TARGET"
-curl -fsSL "${BASE_URL}/${ARCHIVE}" -o "${WORK_DIR}/${ARCHIVE}"
-curl -fsSL "${BASE_URL}/${ARCHIVE}.sha256" -o "${WORK_DIR}/${ARCHIVE}.sha256"
+curl --proto '=https' --tlsv1.2 -fsSL "${BASE_URL}/${ARCHIVE}" -o "${WORK_DIR}/${ARCHIVE}"
+curl --proto '=https' --tlsv1.2 -fsSL "${BASE_URL}/${ARCHIVE}.sha256" -o "${WORK_DIR}/${ARCHIVE}.sha256"
 
 verify_sha256() {
   CR="$(printf '\r')"
