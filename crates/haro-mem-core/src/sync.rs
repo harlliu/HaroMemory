@@ -321,6 +321,7 @@ impl OpLogSync {
         let mut line = serde_json::to_string(op)?;
         line.push('\n');
 
+        #[cfg(unix)]
         let existed = seg_path.exists();
         let mut file = OpenOptions::new()
             .create(true)

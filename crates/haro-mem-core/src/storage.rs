@@ -145,6 +145,7 @@ impl MemoryStore {
                 }
             }
         }
+        #[cfg(unix)]
         let existed = expanded.exists();
         let conn = Connection::open(&expanded)?;
         #[cfg(unix)]
