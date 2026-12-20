@@ -27,7 +27,7 @@ HaroMemory is a Rust-native long-term memory engine and [Model Context Protocol 
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **Vector / Graph DB Required** | **None** (single SQLite file) | Vector DB (+ optional Graph DB) | Graph DB (Neo4j / FalkorDB) | Postgres / SQLite + embeddings | Vector DB + embedding model |
 | **Docker / Server Stack** | **None** (single native binary) | Usually / Cloud | Yes / Cloud | Yes (server daemon) | Usually |
-| **Prefix KV Cache Native** | **Yes** (append-only, up to 95% hit) | No | No | Partial (in-context) | No |
+| **Prefix KV Cache Native** | **Yes** (append-only, up to `99.8%` local steady-state hit / `84.04×` TTFT speedup) | No | No | Partial (in-context) | No |
 | **Mobile / Edge Footprint** | **`886 KiB`** iOS arm64 UniFFI dylib (`475 KiB` gzipped) | Python / Cloud API | Server-side | Python server | Heavy (embed runtime + index) |
 | **Zero-Server Multi-Device Sync** | **Yes** (iCloud / Syncthing Op-Log) | Cloud / self-hosted | Cloud / self-hosted | Server-centralized | Manual |
 | **MCP Server Distribution** | **Native binary + GHCR + MCP Registry** | Available | Available | Available | Varies |
@@ -110,46 +110,107 @@ Add `sync_dir` to `~/.haro/config.json` to enable conflict-free, **single-writer
 }
 ```
 
-Optional advanced keys in `config.json`: `expose_admin_tools` (default `false`), `enable_autonomous_forget` (default `true`), `max_forget_per_call` (default `3`), `profile_scan_policy` (`"auto"` [default] | `"always_parallel"` | `"off"`), `parallel_profile_scan` (auto-enabled for remote APIs, `false` for local loopback servers), `profile_block_token_limit` (default `4096`), `max_profile_blocks_per_recall` (default `3`), `max_output_tokens` (default `16384`), `expand_session_siblings` (default `true`), `comparison_context_window`, `latency_token_budget`, `main_model_injection_budget`, `summary_block_token_limit`.
+Optional advanced keys in `config.json`: `expose_admin_tools` (default `false`), `enable_write_semantic_recall` (default `true`), `max_forget_per_call` (default `3`; `0` disables autonomous erasure), `profile_scan_policy` (`"auto"` [default] | `"always_parallel"` | `"off"`), `parallel_profile_scan` (auto-enabled for remote APIs, `false` for local loopback servers), `profile_block_token_limit` (default `4096`), `max_profile_blocks_per_recall` (default `3`), `max_output_tokens` (default `16384`), `expand_session_siblings` (default `true`), `comparison_context_window`, `latency_token_budget`, `main_model_injection_budget`, `summary_block_token_limit`.
 
 </details>
 
 ---
 
-## Authoritative Benchmarks: LongMemEval-S (ICLR 2025) & LoCoMo (ACL 2024)
+## Authoritative Benchmarks: Full LoCoMo (1,540 QA), Full LongMemEval-S (500 QA) & Hardware Scaling
 
-Evaluated via `haro_eval` (`crates/haro-mem-bench/src/bin/haro_eval.rs`) on the exact `v0.5.0` release binary with **zero warmup (cold-start KV cache)**, **zero dataset-specific prompts**, a **single category-blind answer prompt**, **100% untruncated** **BM25 (Top-5)** baseline, and **0 ingestion / recall errors**:
+All evaluations run unmodified `v0.5.0` `haro-mem-core` with **zero warmup (cold-start cloud KV cache)**, **zero dataset-specific prompts**, a **single category-blind answer prompt** (`--answer-ctx-chars 0`), **100% untruncated** retrieval baselines, and **0 ingestion / recall errors**. Cloud benchmarks use `deepseek-flash` (`DeepSeek-V4.1-Flash-1214`, 128K window, `T=0.0` routing/QA/judge, `T=0.1` extraction) and `BAAI/bge-m3` embeddings; cross-model blinded QA & independent judge audits use `Gemini Neon (High)`.
 
-### 1. Unified LongMemEval-S (ICLR 2025 — 70 Stratified Questions: 6 Official Categories × 10 + 10 `*_abs` Abstention)
+### 1. Full Official LoCoMo (ACL 2024 — All 10 Conversations, 1,540 Cat 1–4 QA, `1,536` Recall Denom)
 
-| System | Recall@5 (60) | Recall (All, 60) | **6-Cat QA (60)** | **Abstention (10)** | **Unified QA (70)** | Avg Ctx Tok | Avg Sess |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| BM25 RAG (Top-5, untruncated) | 50/60 (83.3%) | 50/60 (83.3%) | 47/60 (78.3%) | 10/10 (100.0%) | 57/70 (81.4%) | 15,394 | 5.00 |
-| **HaroMemory `v0.5.0` (`deepseek-flash`)** | **57/60 (95.0%)** | **57/60 (95.0%)** | **55/60 (91.7%)** | **10/10 (100.0%)** | **65/70 (92.9%)** | **4,662 (-69.7%)** | **1.91** |
+| System (`deepseek-flash`) | Recall@5 (1,536) | Recall (All) | **Overall QA (1,540)** | Multi-hop (282) | Temporal (321) | Open-dom. (96) | Single-hop (841) | Avg Ctx Tok | Avg Sess | Ingest /Sess |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| Mem0 v2.2.1 (`bge-m3`, Top-10) | — | — | 55.6% (856) | 34.4% | 56.1% | 31.3% | 65.3% | **466** | — | 16,036 ms |
+| Dense RAG (`bge-m3`, Top-5) | 74.2% | 74.2% | 73.6% (1,134) | 53.5% | 67.0% | 46.9% | 86.0% | 4,617 | 5.00 | — |
+| Full-Context (100% verbatim) | 100%* | 100%* | 75.8% (1,167) | 52.5% | 73.2% | 44.8% | 88.1% | 24,129 | All | — |
+| BM25 RAG (Top-5) | 77.4% | 77.4% | 75.9% (1,169) | 45.0% | 69.2% | 46.9% | **92.2%** | 4,535 | 5.00 | — |
+| **HaroMemory `v0.5.0`** | **86.8%** | **91.5%** | **84.4% (1,299)** | **79.8%** | **82.9%** | **49.0%** | 90.5% | 1,864 | **3.80** | **523 ms** |
 
-- **Per-type QA accuracy (`Haro v0.5.0` vs `BM25`)**: `knowledge-update` **10/10** (vs 8/10), `single-session-assistant` **10/10** (vs 10/10), `single-session-preference` **9/10** (vs 6/10), `single-session-user` **9/10** (vs 10/10), `temporal-reasoning` **9/10** (vs 9/10), `multi-session` **8/10** (vs 4/10, **2×**), `abstention` **10/10** (vs 10/10).
-- **Efficiency & cold-start telemetry**: `3,387` sessions ingested at **`575 ms/session`** (`16,004` memories, `0` errors); **`46.6%` cold-start Prefix KV Cache hit** (`691,072 / 1,484,100` tokens); `3.3×` leaner downstream context (`4,662` vs `15,394` tokens); recall latency Avg `3,449.5 ms` / P95 `6,766 ms` (`5.36` LLM calls/query).
+*\*Full-Context injects 100% of all sessions by construction (not Top-5).*
 
-### 2. Official LoCoMo (ACL 2024 — All 10 Conversations, 310 Stratified QA, `306` Non-Empty Gold Recall Denom)
+- **Beating 100% Full-Context Stuffing (+8.6 pp with 12.9× fewer tokens)**: Even with zero retrieval loss and 97.3% provider KV cache hit on the 24,129-token verbatim history, Full-Context suffers severe attention dilution on Multi-hop (**52.5%**) and Temporal (**73.2%**). HaroMemory raises Multi-hop to **79.8% (+27.3 pp)** and Temporal to **82.9% (+9.7 pp)** using **92.3% fewer tokens** (`1,864` vs `24,129`).
+- **Beating `BAAI/bge-m3` Dense RAG & Open-Source Mem0 v2.2.1**: Leads multi-chunk `bge-m3` Dense RAG by **+12.6 pp** at strict Top-5 recall (`86.8%` vs `74.2%`) and **+10.8 pp** QA (`84.4%` vs `73.6%`) with **59.6% fewer tokens**; leads open-source `mem0ai==2.2.1` (default Qdrant backend, Top-10, identical LLM & `bge-m3` embeddings, no optional Neo4j graph/reranker extras) by **+28.8 pp** while ingesting **30.7× faster** (`523 ms` vs `16,036 ms/session`).
+- **Cold-start cloud telemetry**: `272` sessions ingested → `1,796` memories (`1,200` episodic, `596` profile), `0` errors; **`46.1%`** cold-start cloud Prefix KV Cache hit (`8.45M / 18.32M` routing prompt tokens, `11.9K`/query); `3.98` avg LLM calls/query; recall latency `2.67 s` avg / `6.10 s` p95.
 
-| System & QA Model | Recall@5 (306) | Recall (All, 306) | **Overall QA (310)** | Multi-hop (80) | Temporal (80) | Open-domain (70) | Single-hop (80) | Avg Ctx Tok |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| BM25 (Top-5) + `deepseek-flash` | 187/306 (61.1%) | 187/306 (61.1%) | 197/310 (63.5%) | 35/80 (43.8%) | 56/80 (70.0%) | 32/70 (45.7%) | 74/80 (92.5%) | 4,521 |
-| **Haro `v0.5.0` + `deepseek-flash`** | **237/306 (77.5%)** | **258/306 (84.3%)** | **236/310 (76.1%)** | **62/80 (77.5%)** | **67/80 (83.8%)** | **36/70 (51.4%)** | 71/80 (88.8%) | **2,432 (-46.2%)** |
-| BM25 (Top-5) + `Gemini Neon (High)` *(blinded A/B)* | 187/306 (61.1%) | 187/306 (61.1%) | 220/310 (71.0%) | 36/80 (45.0%) | 60/80 (75.0%) | 51/70 (72.9%) | 73/80 (91.2%) | 4,521 |
-| **Haro `v0.5.0` + `Gemini Neon (High)`** *(blinded A/B)* | **237/306 (77.5%)** | **258/306 (84.3%)** | **266/310 (85.8%)** | **69/80 (86.2%)** | **70/80 (87.5%)** | **53/70 (75.7%)** | **74/80 (92.5%)** | **2,432 (-46.2%)** |
+### 2. Full Official LongMemEval-S (ICLR 2025 — All 500 QA: 470 Across 6 Categories + 30 `*_abs` Abstention)
 
-- **Strict Top-5 parity & frontier QA scaling**: Even at strict Top-5 parity (`Recall@5`), Haro leads BM25 by **+16.4 pp** (`77.5%` vs `61.1%`) and **+23.2 pp** overall (`84.3%`) while using **46.2% fewer context tokens** (`2,432` vs `4,521`; AvgSessions `5.77` vs `5.00`). Keeping Haro's memory engine on lightweight `deepseek-flash` while pairing the retrieved context with **`Gemini Neon (High)`** in a randomized-slot blinded A/B evaluation lifts overall LoCoMo accuracy to **85.8% (`266/310`, +14.8 pp vs BM25)** and wins **all 4 categories** (Multi-hop **86.2%**, +41.2 pp vs BM25).
-- **Efficiency & cold-start telemetry**: `272` sessions ingested at **`692 ms/session`** (`1,784` memories, `0` errors); **`43.1%` cold-start Prefix KV Cache hit** (`1,992,960 / 4,628,668` tokens); recall latency Avg `3,318.9 ms` / P95 `7,099 ms` (`4.64` LLM calls/query).
+| System (`deepseek-flash`) | **All (500)** | 6-Cat (470) | Pref. (30) | Multi (121) | Temp. (127) | Update (72) | User (64) | Asst. (56) | Abs. (30) | Avg Ctx Tok |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| BM25 (Top-5) | 80.6% (403) | 80.0% | 66.7% | 62.8% | 77.2% | 88.9% | **96.9%** | **100.0%** | **90.0%** | 16,251 |
+| Dense (`bge-m3`, Top-5) | 83.0% (415) | 82.6% | 66.7% | 74.4% | 70.9% | **97.2%** | **96.9%** | **100.0%** | **90.0%** | 16,119 |
+| **HaroMemory `v0.5.0`** | **89.4% (447)** | **89.4%** | **86.7%** | **81.0%** | **87.4%** | 94.4% | 95.3% | **100.0%** | **90.0%** | **5,290** |
+
+- **Largest gains on hard reasoning categories**: **+20.0 pp** on `single-session-preference` (**86.7%** vs `66.7%` for both BM25 & `bge-m3`), **+16.5 pp** over `bge-m3` on `temporal-reasoning` (**87.4%** vs `70.9%`) via pure-Rust proleptic Gregorian calendar grounding, and **+6.6 pp / +18.2 pp** on `multi-session` (**81.0%** vs `74.4%` / `62.8%`), while compressing context by **67.2% (3.05× leaner: `5,290` vs `16,119` tokens; `2.02` vs `5.00` avg sessions)**.
+- **Full-scale telemetry**: `23,867` sessions ingested at **`824 ms/session`** → `112,753` memories (`87,828` episodic, `24,925` profile), `0` errors; strict `Recall@5 = 88.3%` / `Recall(All) = 88.7%` (vs `88.9%` Dense, `83.4%` BM25 — LSM tombstoning intentionally masks outdated `knowledge-update` sessions while sustaining `94.4%` update QA); **`46.9%`** cold-start Prefix KV Cache hit (`4.65M / 9.91M` tokens, `19.8K`/query across 500 isolated single-query DBs); `5.06` avg LLM calls; recall latency `3.97 s` avg / `9.00 s` p95.
+
+### 3. Cross-Model Blinded QA & Independent Judge Audit (`Gemini Neon (High)`)
+
+| System (`Gemini Neon (High)` 3-Way Blinded QA) | **Overall (310)** | Multi-hop (80) | Temporal (80) | Open-dom. (70) | Single-hop (80) | Avg Ctx Tok |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| BM25 RAG (Top-5) | 69.7% (216) | 40.0% (32) | 75.0% (60) | 72.9% (51) | **91.3% (73)** | 4,521 |
+| Dense RAG (`bge-m3`, Top-5) | 71.6% (222) | 55.0% (44) | 76.3% (61) | 67.1% (47) | 87.5% (70) | 4,589 |
+| **HaroMemory `v0.5.0`** | **85.5% (265)** | **83.8% (67)** | **87.5% (70)** | **80.0% (56)** | 90.0% (72) | **2,357** |
+
+- **Frontier QA scaling (same frozen contexts)**: On a category-balanced 310-question slice of our LoCoMo 1,540 contexts, pairing HaroMemory's lightweight `deepseek-flash` memory engine with blinded **`Gemini Neon (High)`** lifts overall accuracy to **85.5% (+13.9 pp vs `bge-m3`, +15.8 pp vs BM25)** while cutting context by **48.6%** vs Dense (`47.9%` vs BM25). On the exact same 70 frozen Open-domain contexts, accuracy leaps from **44.3% (`31/70`)** under `deepseek-flash` (overall `74.8%` vs `64.5%` Dense, `63.9%` BM25) to **80.0% (`56/70`, +12.9 pp vs `bge-m3`)**.
+- **Independent Judge Agreement (`Cohen's κ = 0.9404`)**: Auditing 150 stratified LongMemEval-S items (450 blinded A/B/C predictions across BM25, `bge-m3`, and HaroMemory) with **`Gemini Neon (High)`** yields **98.44% raw agreement (`443/450`, `κ = 0.9404`)** with **100.0% agreement** on HaroMemory's 150 items (`90.7%` under both judges). Under the independent judge, HaroMemory's margin over `bge-m3` widens from `+8.7 pp` to **`+10.0 pp`** (`90.7%` vs `80.7%`; BM25 `81.3%`).
+
+### 4. Real-Hardware Prefix KV Cache TTFT (Apple M4 Max), Local Offline Qwen3 & Systems Scaling
+
+- **Isolated Apple M4 Max `oMLX` Prefix KV Cache TTFT (`Qwen3-30B-A3B-Instruct-2507-8bit`, zero background GPU load)**: Tail-only appends sustain **96.3–99.8%** steady-state KV cache hit rate from `N = 50` (`1,863` tok) to `N = 1,200` (`42,564` tok), delivering **6.91× → 84.04×** streaming TTFT speedup (**`1.15 s` vs `96.83 s`**, saving **95.7 s/query** at `42.6K` tokens) and **1.50×–1.94×** speedup (for `N ≥ 100`) even on the first query after a bulk 50–100% store expansion.
+- **100% Local Offline End-to-End Feasibility (`Qwen3-30B-A3B-Instruct-2507-8bit`, LoCoMo Convs 0–1, `n = 56`, zero cloud calls)**: Extracts `229` memories (`151` episodic, `78` profile) with `0` errors; cuts context by **36.5%** (`2,884` vs `4,541` tok), raises overall evidence recall from `66.7%` to **`74.1%` (`40/54`, +7.4 pp)** across `6.41` vs `5.00` avg sessions (strict `Recall@5`: `63.0%` vs `66.7%`), and reaches **`71.4%` (`40/56`)** vs BM25 `66.1%` (`37/56`, +5.3 pp) while beating or tying BM25 across all 4 categories (`40.2%` cold-start local KV hit, peaking at `78–86%` on `DetailDirect`/`ProfileDirect` and `92%` on `SummaryFallbackScan`; `19.04 s` avg / `45.65 s` p95 recall at `--concurrency 1`).
+- **Offline SQLite Storage, Durable Write Scaling & Op-Log Sync (`N = 100 → 10,000` on M4 Max SSD)**: **10,000 atomic memories occupy `7.84 MiB`** (`822 B/memory`); near-constant durable write latency **`5.01–5.12 ms p50`** (`6.48–7.06 ms p95`, including SQLite WAL commit + inline Op-Log JSONL emission & `sync_data()`); incremental `Sync Check` (`0` pending) takes `11.3 ms`; `Cold Sync Pull` replays all 10,000 ops onto a fresh device with zero duplicates in **`2.87 s`** (`~3,486 ops/s`).
+
+<details>
+<summary><strong>Detailed Hardware TTFT, SQLite Scaling &amp; Module Ablation Tables (LoCoMo 310)</strong></summary>
+
+#### Isolated Apple M4 Max `oMLX 0.8.6rc2` Prefix KV Cache TTFT (`Qwen3-30B-A3B-Instruct-2507-8bit`)
+
+| Memories (`N`) | Prompt Tok | Growth TTFT (Hit%) | Steady TTFT (Hit%) | Mutated TTFT (Hit%) | Steady Speedup | Growth Speedup |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 50 | 1,863 | 1,001.1 ms (0.0%) | **162.1 ms (96.3%)** | 1,120.3 ms (0.0%) | **6.91×** | 1.12× |
+| 100 | 3,635 | 1,453.1 ms (49.3%) | **253.8 ms (98.7%)** | 2,784.4 ms (0.0%) | **10.97×** | 1.92× |
+| 200 | 7,174 | 3,754.2 ms (50.0%) | **542.2 ms (96.4%)** | 6,493.0 ms (0.0%) | **11.98×** | 1.73× |
+| 400 | 14,245 | 10,373.6 ms (48.5%) | **610.3 ms (98.9%)** | 16,522.7 ms (0.0%) | **27.07×** | 1.59× |
+| 800 | 28,402 | 33,620.2 ms (49.6%) | **1,269.8 ms (99.2%)** | 50,351.2 ms (0.0%) | **39.65×** | 1.50× |
+| 1,200 | 42,564 | 49,959.3 ms (66.2%) | **1,152.2 ms (99.8%)** | 96,833.4 ms (0.0%) | **84.04×** | **1.94×** |
+
+#### Module Ablation Study & Tight-Budget Stress Test (Category-Balanced LoCoMo 310, `deepseek-flash`, Recall Denom = `306`)
+
+| Variant | Rec@5 | Rec(All) | QA (310) | Multi-hop (80) | Open-dom. (70) | LLM Calls | Avg / p95 Lat. |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Full HaroMemory `v0.5.0`** | 77.5% | 84.3% | 76.1% | 62/80 | 36/70 | 4.64 | 3.32 s / 7.10 s |
+| Tight Budget (`T_th=256`, `summary-only`) | 74.5% (-3.0) | 83.3% (-1.0) | **73.2% (-2.9)** | 60/80 (-2) | **31/70 (-5)** | **11.82 (2.55×)** | **7.92 s / 23.09 s** |
+| w/o Profile Prefix Channel (`no-profile`) | **73.5% (-4.0)** | 82.0% (-2.3) | 75.2% (-0.9) | 64/80 (+2) | 33/70 (-3) | 4.24 | 3.33 s / 7.31 s |
+| w/o Aggregation Sweep (`no-agg-sweep`) | 75.2% (-2.3) | **81.7% (-2.6)** | 75.5% (-0.6) | 59/80 (-3) | 36/70 (0) | 4.26 | 3.69 s / 8.88 s |
+| w/o Multi-hop & Siblings (`no-mh-sib.`) | 76.8% (-0.7) | 83.7% (-0.6) | 74.8% (-1.3) | **58/80 (-4)** | 34/70 (-2) | 2.94 | 2.36 s / 5.18 s |
+| w/o Write Consolidation (`no-consol.`) | 75.5% (-2.0) | 83.3% (-1.0) | 76.8% (+0.7) | 64/80 (+2) | 36/70 (0) | 4.53 | 3.18 s / 6.77 s |
+
+*(Note: Relative to full LoCoMo 1,540, LoCoMo 310 is category-balanced—upweighting Open-domain from 6.2% to 22.6% and downweighting Single-hop from 54.6% to 25.8%—so Full HaroMemory micro-averaged QA shifts from `84.4%` to `76.1%`. Bold in ablated rows marks the sharpest degradation per column.)*
+
+#### Offline SQLite Storage, Durable Write Latency & Two-Device Op-Log Sync Scaling (Apple M4 Max SSD)
+
+| Memories (`N`) | SQLite Size | Bytes/Mem | Write p50 / p95 | List-50 p50 | Sync Check | Cold Sync Pull |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 100 | 224.0 KiB | 2,294 | 5.01 / 6.91 ms | 0.33 ms | 0.8 ms | 30.3 ms |
+| 500 | 572.0 KiB | 1,171 | 5.05 / 6.93 ms | 0.52 ms | 1.2 ms | 95.6 ms |
+| 1,000 | 956.0 KiB | 979 | 5.04 / 6.52 ms | 0.87 ms | 1.8 ms | 169.7 ms |
+| 5,000 | 3.98 MiB | 835 | 5.03 / 6.48 ms | 3.92 ms | 3.5 ms | 1,107.2 ms |
+| **10,000** | **7.84 MiB** | **822** | **5.12 / 7.06 ms** | **7.22 ms** | **11.3 ms** | **2,869.0 ms** |
+
+</details>
 
 <details>
 <summary><strong>Transparent Methodology Disclosures &amp; Exact Reproduction Commands</strong></summary>
 
-- **Subset & fairness disclosures**:
-  1. **Stratified subsets**: LongMemEval-S evaluates 70/500 questions (10 per each of the 6 official categories + 10 `*_abs` abstention items) in a **single unified run**; LoCoMo evaluates 310/1,540 questions across all 10 official conversations (stratified `<= 8/cat`, official `blip_caption` included identically for all systems, with the 4 empty-gold items excluded from the recall denominator = `306`).
-  2. **Judge disclosure**: Built-in `haro_eval` runs use `deepseek-flash` (non-thinking) for both memory/QA and judging under official rubrics. The LoCoMo frontier comparison uses **`Gemini Neon (High)`** on the exact same saved `v0.5.0` and BM25 retrieved contexts with randomized A/B slot blinding.
-  3. **Latency vs. accuracy tradeoff**: Unlike `0 ms` lexical BM25, Haro trades `~3.3–3.4 s` average recall latency (`4.6–5.4` small-model calls, `43–47%` cold-start KV cache hit) for `46–70%` smaller downstream QA prompts and `+11.5 pp` to `+14.8 pp` higher end-to-end QA accuracy.
-  4. **No cross-paper apples-to-oranges claims**: Main tables only compare baselines evaluated inside the same `haro_eval` harness on the identical subset, prompts, and judge.
+- **Peer-review fairness disclosures**:
+  1. **Complete official datasets**: LoCoMo evaluates all `1,540` answerable Cat 1–4 questions across all 10 conversations (official multimodal `blip_caption` included identically for all systems; 4 empty-gold items excluded from recall denominator = `1,536`). LongMemEval-S evaluates all `500` questions (`470` across all 6 official categories + `30` `*_abs` abstention items).
+  2. **Models & judge integrity**: Main runs use `deepseek-flash` (`DeepSeek-V4.1-Flash-1214`, `T=0.0` routing/QA/judge, `T=0.1` extraction) and `BAAI/bge-m3` (`1,600`-char chunks / `1,200`-char stride, Top-5 untruncated; Mem0 `v2.2.1` default Qdrant, Top-10, `max_tokens=4096`). Self-judge bias is ruled out via randomized A/B/C blinded evaluation with `Gemini Neon (High)` (`98.44%` agreement, `Cohen's κ = 0.9404` across 450 predictions).
+  3. **Asymmetric cost-tiering tradeoff**: Unlike `0 ms` lexical BM25, HaroMemory invokes `4.0–5.1` cheap, KV-cached comparison-model routing calls per recall (`2.7–4.0 s` avg on cloud APIs, `11.9K–19.8K` routing prompt tokens/query, `46–47%` cold-start cached) to cut expensive downstream QA context by `48–92%` on cloud benchmarks (`36.5%` offline) and raise accuracy by `+6.4` to `+15.8 pp` over strong retrieval/full-context baselines (`+5.3 pp` offline; `+28.8 pp` over Mem0 v2.2.1).
+  4. **No cross-paper apples-to-oranges claims**: All tables compare baselines executed under identical models, prompts, and evaluators.
 
 ```bash
 # Download official datasets (Hugging Face / upstream)
@@ -159,15 +220,28 @@ Evaluated via `haro_eval` (`crates/haro-mem-bench/src/bin/haro_eval.rs`) on the 
 #   uvx --from modelscope-hub modelscope download --dataset evalscope/locomo --local_dir ./data/locomo
 #   uvx --from modelscope-hub modelscope download --dataset evalscope/longmemeval-cleaned --include 'longmemeval_s_cleaned.json' --local_dir ./data/longmemeval
 
-# Reproduce Unified LongMemEval-S 70q (60 official + 10 abstention)
-HARO_API_KEY="your-api-key" cargo run --release -p haro-mem-bench --bin haro_eval -- \
-  --base-url https://api.example.com/v1 --model deepseek-flash --judge-model deepseek-flash --concurrency 8 \
-  longmemeval --file data/longmemeval/longmemeval_s_cleaned.json --per-category 10 --abstention 10
+# Reproduce Full LoCoMo (1,540 Cat 1–4 QA across all 10 conversations)
+HARO_BASE_URL="https://api.example.com/v1" HARO_API_KEY="your-api-key" \
+cargo run --release -p haro-mem-bench --bin haro_eval -- \
+  --model deepseek-flash --judge-model deepseek-flash \
+  --embed-url http://127.0.0.1:8098/v1 --embed-model BAAI/bge-m3 \
+  --concurrency 12 locomo --file data/locomo/locomo10.json \
+  --convs 10 --per-category 1000
 
-# Reproduce Official LoCoMo 310q (all 10 conversations, saving retrieved contexts for cross-model QA)
-HARO_API_KEY="your-api-key" cargo run --release -p haro-mem-bench --bin haro_eval -- \
-  --base-url https://api.example.com/v1 --model deepseek-flash --judge-model deepseek-flash --concurrency 8 \
-  locomo --file data/locomo/locomo10.json --convs 10 --per-category 8 --save-contexts locomo310_contexts.json
+# Reproduce Full LongMemEval-S (500 QA: 470 across 6 categories + 30 abstention)
+HARO_BASE_URL="https://api.example.com/v1" HARO_API_KEY="your-api-key" \
+cargo run --release -p haro-mem-bench --bin haro_eval -- \
+  --model deepseek-flash --judge-model deepseek-flash \
+  --embed-url http://127.0.0.1:8098/v1 --embed-model BAAI/bge-m3 \
+  --concurrency 8 longmemeval \
+  --file data/longmemeval/longmemeval_s_cleaned.json \
+  --per-category 200 --abstention 50
+
+# Reproduce 100% Local Offline End-to-End Validation (Apple Silicon oMLX, LoCoMo Convs 0–1, n=56)
+cargo run --release -p haro-mem-bench --bin haro_eval -- \
+  --base-url http://127.0.0.1:8000/v1 \
+  --model Qwen3-30B-A3B-Instruct-2507-8bit --concurrency 1 \
+  locomo --file data/locomo/locomo10.json --convs 2 --per-category 8
 ```
 
 </details>
@@ -181,8 +255,8 @@ HARO_API_KEY="your-api-key" cargo run --release -p haro-mem-bench --bin haro_eva
 | Dense embeddings miss metaphors, implicit state & rare domain terms | **Vectorless semantic routing**: a fast LLM selects keywords directly over the global keyword registry |
 | Re-prefilling thousands of keywords/summaries is too slow | **Append-only Prefix KV Cache**: strictly fixed token-boundary-isolated prefix (`system`) + dynamic query (`user`), updated *only* at the tail on new keywords |
 | Fixed `Index -> Summary -> Full` pipeline adds latency when few items match | **Size-Aware Adaptive Granularity Router**: `S_detail <= T_th` goes **Detail-Direct** (1 pass, zero loss); `S_detail > T_th` drops to **Summary-First** screening |
-| Keyword misses or false positives fail silently | **Chunked Sealed-Block Summary Fallback**: historical summary blocks are sealed read-only (immutable KV cache, zero write amplification), scanned in descending hit-rate order with LSM tombstone filtering |
-| Hard to ship on iPhone / Android / Mac simultaneously | **Pure Rust Core + Optional Bundled SQLite + UniFFI Dependency Inversion**: compiles to an **`886 KiB` iOS arm64 library** (`475 KiB` gzipped) with zero HTTP/TLS/Tokio dependencies |
+| Keyword misses or false positives fail silently | **Chunked Sealed-Block Summary Fallback**: historical summary blocks are sealed read-only (immutable KV cache, avoiding in-place block rewrites during active sessions), scanned in descending hit-rate order with LSM tombstone filtering |
+| Hard to ship on iPhone / Android / Mac simultaneously | **Rust Core + Optional Bundled SQLite + UniFFI Dependency Inversion**: compiles to an **`886 KiB` iOS arm64 library** (`475 KiB` gzipped) with zero HTTP/TLS/Tokio dependencies |
 
 ---
 
@@ -191,8 +265,8 @@ HARO_API_KEY="your-api-key" cargo run --release -p haro-mem-bench --bin haro_eva
 - **`crates/haro-mem-core`**: **100% offline, runtime-agnostic, zero-HTTP/zero-TLS** Rust memory kernel (`rusqlite` with optional `bundled-sqlite` feature, `serde`/`serde_json`, `thiserror`, `async-trait` — zero `chrono`, zero `tokio`), implementing append-only prefix building, recall-aware atomic `remember()` with lossless `turn_indices` grounding + timestamp-safe LSM conflict resolution, zero-LLM `remember_structured()`, two-phase atomic `update()`, size-aware routing, hit-rate-ordered sealed-block fallback, 1-hop multi-hop recall, zero-LLM active session sibling expansion, optional single-writer Op-Log multi-device sync (`sync_dir`), and the pure `LlmBackend` dependency-inversion trait.
 - **`crates/haro-mem-mcp`**: HTTP transport layer (`OpenAiCompatBackend` with 429/5xx exponential backoff retry, native DeepSeek & vLLM/oMLX thinking-toggle support, no-redirect/4 MiB body hardening, and multi-engine `cached_tokens` telemetry) + standards-compliant **Model Context Protocol (MCP) stdio server** (`haro-mcp`) exposing 2 autonomous core tools by default (`haro_recall`, `haro_remember`) plus 4 optional admin tools via `--expose-admin-tools` (`haro_list`, `haro_stats`, `haro_compact`, `haro_sync`).
 - **`crates/haro-mem-ffi`**: **Zero-HTTP/zero-TLS/zero-Tokio** UniFFI mobile SDK (`886 KiB` stripped iOS arm64 dylib / `475 KiB` gzipped linking system `libsqlite3`, or `bundled-sqlite` option) powered by `futures-executor` + **Dependency Inversion** (`FfiLlmBackend` callback interface) for **Swift (macOS/iOS)**, **Kotlin (Android)**, and **Python**.
-- **`crates/haro-mem-cli`**: Ready-to-use `haro` CLI (`remember`, `remember-structured`, `recall`, `update`, `forget`, `compact`, `stats`, `sync`, `export-feedback`).
-- **`crates/haro-mem-bench`**: Head-to-head benchmark harness comparing **HaroMemory** vs **BM25 Lexical RAG** vs **Dense Vector RAG** vs **Naive Uncached LLM Scan**.
+- **`crates/haro-mem-cli`**: Ready-to-use `haro` CLI (`remember`, `remember-structured`, `recall`, `list`, `update`, `forget`, `compact`, `stats`, `sync`, `export-feedback`).
+- **`crates/haro-mem-bench`**: Official LoCoMo / LongMemEval-S & head-to-head benchmark harness comparing **HaroMemory** vs **BM25 Lexical RAG** vs **Dense Vector RAG** vs **Naive Uncached LLM Scan**.
 
 <details>
 <summary><strong>CLI &amp; Local Development Quick Reference</strong></summary>
@@ -214,7 +288,7 @@ haro remember \
 echo '[{"role":"user","content":"I graduated with a Business Administration degree and adopted a golden retriever named Milo."}]' | \
   haro remember --session-time "2026-12-17 16:00" --source-id "session_42" --max-memories 8
 
-# 2c. Direct zero-LLM structured write (~1 ms, supports --kind episodic|profile & --subject)
+# 2c. Direct zero-LLM structured write (~1 ms local WAL / ~5 ms durable with Op-Log sync; supports --kind episodic|profile & --subject)
 haro remember-structured \
   --kind profile --subject user \
   --detail "User prefers concise safe Rust with zero unsafe and SQLite WAL mode." \
