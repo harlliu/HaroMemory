@@ -146,7 +146,7 @@
 
   <line x1="432" y1="490" x2="432" y2="526" stroke="#1e293b" stroke-width="1.5"/>
 
-  <text x="454" y="503" class="kpi-val" fill="#a78bfa">529 KB</text>
+  <text x="454" y="503" class="kpi-val" fill="#a78bfa">886 KiB</text>
   <text x="454" y="523" class="kpi-lbl">iOS arm64 UniFFI dylib</text>
 
   <line x1="600" y1="490" x2="600" y2="526" stroke="#1e293b" stroke-width="1.5"/>

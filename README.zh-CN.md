@@ -11,7 +11,7 @@
 
 [English](./README.md) | **简体中文**
 
-> **零向量数据库 · 零 Embedding 模型 · 无需 Docker · 单文件 SQLite · iOS arm64 仅 `529 KB` · 前缀 KV Cache 原生架构**
+> **零向量数据库 · 零 Embedding 模型 · 无需 Docker · 单文件 SQLite · iOS arm64 仅 `886 KiB`（gzip 后 `475 KiB`）· 前缀 KV Cache 原生架构**
 
 HaroMemory 是一个用纯 Rust 编写的 AI Agent 长期记忆引擎与 [Model Context Protocol (MCP)](https://modelcontextprotocol.io) 服务器，面向本地及端侧 Agent（Claude Code、Cursor、Codex、OpenMinis、iOS/Android）。不同于依赖静态向量嵌入（在跨领域隐喻、时序状态演进与隐含语义上极易失真）的传统 RAG，HaroMemory 将**单文件 SQLite 三层结构化明文存储**、**严格尾追加的前缀 KV Cache 复用**与**返回数据量驱动的动态粒度路由**融为一体。
 
@@ -28,7 +28,7 @@ HaroMemory 是一个用纯 Rust 编写的 AI Agent 长期记忆引擎与 [Model 
 | **向量库 / 图数据库依赖** | **无**（单文件 SQLite） | 向量库（+ 可选图库） | 图数据库（Neo4j / FalkorDB） | Postgres / SQLite + 向量 | 向量库 + Embedding 模型 |
 | **Docker / 后台服务** | **无需**（单个原生二进制） | 通常需要 / 云端 | 需要 / 云端 | 需要（服务端常驻） | 通常需要 |
 | **前缀 KV Cache 原生复用** | **是**（严格尾追加，峰值 95%） | 否 | 否 | 部分（上下文内） | 否 |
-| **端侧 / 移动端体积** | **`529 KB`** iOS arm64 动态库 | Python / 云端 API | 服务端部署 | Python 服务端 | 较重（推理运行时 + 索引） |
+| **端侧 / 移动端体积** | **`886 KiB`** iOS arm64 动态库（gzip 后 `475 KiB`） | Python / 云端 API | 服务端部署 | Python 服务端 | 较重（推理运行时 + 索引） |
 | **无服务器多端同步** | **支持**（iCloud / Syncthing Op-Log） | 云端 / 自托管 | 云端 / 自托管 | 服务端集中存储 | 需自行维护 |
 | **MCP 分发方式** | **原生二进制 + GHCR + 官方 MCP Registry** | 支持 | 支持 | 支持 | 视实现而定 |
 
@@ -182,7 +182,7 @@ HARO_API_KEY="your-api-key" cargo run --release -p haro-mem-bench --bin haro_eva
 | 每次重算上万条关键词/摘要的 Prefill 太慢 | **严格尾追加前缀 KV Cache**：固定 Token 边界隔离前缀（`system`）+ 动态查询后缀（`user`），仅在新增关键词时追加到末尾 |
 | 固定“索引 → 摘要 → 原文”流水线在候选很少时徒增延迟 | **返回大小驱动的动态粒度路由**：`S_detail <= T_th` 直接原文比对（单轮零损耗）；`S_detail > T_th` 自动降级走摘要初筛 |
 | 关键词漏召回或误召回时静默失败 | **封块只读摘要兜底**：历史摘要块达到容量即只读封块（KV 永久不变、零写放大），按近期滑窗命中率降序扫描并配合 LSM 墓碑实时过滤 |
-| 难以同时部署到 iPhone / Android / Mac 端侧 | **纯 Rust 内核 + 可选内置 SQLite + UniFFI 依赖倒置**：iOS arm64 仅 **`529 KB`**，零 HTTP/TLS/Tokio 依赖 |
+| 难以同时部署到 iPhone / Android / Mac 端侧 | **纯 Rust 内核 + 可选内置 SQLite + UniFFI 依赖倒置**：iOS arm64 仅 **`886 KiB`**（gzip 后 `475 KiB`），零 HTTP/TLS/Tokio 依赖 |
 
 ---
 
@@ -190,7 +190,7 @@ HARO_API_KEY="your-api-key" cargo run --release -p haro-mem-bench --bin haro_eva
 
 - **`crates/haro-mem-core`**：**100% 纯离线、运行时无关、零 HTTP/TLS** Rust 记忆内核（仅依赖可选内置的 `rusqlite`、`serde`/`serde_json`、`thiserror`、`async-trait`——零 `chrono`、零 `tokio`），完整实现尾追加前缀构建、回忆感知原子写入 `remember()`（含 `turn_indices` 原文溯源与时间戳安全 LSM 冲突消解）、零 LLM `remember_structured()`、两阶段原子事务 `update()`、动态粒度路由、按命中率降序的封块摘要兜底、1 跳多跳补召回、零 LLM 同会话邻近记忆扩展、可选单写者 Op-Log 多端同步（`sync_dir`），以及纯依赖倒置接口 `LlmBackend`。
 - **`crates/haro-mem-mcp`**：HTTP 传输层（`OpenAiCompatBackend`，内置 429/5xx 指数退避重试、原生 DeepSeek 与 vLLM/oMLX 思考模式开关、禁重定向/4 MiB 响应上限加固及多引擎 `cached_tokens` 统计）+ 标准 **MCP stdio 服务器**（`haro-mcp`），默认暴露 2 个自治核心工具（`haro_recall`、`haro_remember`），可通过 `--expose-admin-tools` 开启 4 个运维工具（`haro_list`、`haro_stats`、`haro_compact`、`haro_sync`）。
-- **`crates/haro-mem-ffi`**：**零 HTTP/TLS/Tokio** UniFFI 移动端 SDK（链接系统 `libsqlite3` 时 iOS arm64 仅 **`529 KB`**，压缩后 **`263 KB`**；内置 SQLite 为 `2.8 MB`），基于 `futures-executor` 与**依赖倒置回调接口 `FfiLlmBackend`**，供 **Swift（macOS/iOS）**、**Kotlin（Android）** 与 **Python** 宿主应用直接集成。
+- **`crates/haro-mem-ffi`**：**零 HTTP/TLS/Tokio** UniFFI 移动端 SDK（链接系统 `libsqlite3` 时 iOS arm64 剥离符号仅 **`886 KiB`**，gzip 压缩后 **`475 KiB`**；亦支持 `bundled-sqlite` 内置模式），基于 `futures-executor` 与**依赖倒置回调接口 `FfiLlmBackend`**，供 **Swift（macOS/iOS）**、**Kotlin（Android）** 与 **Python** 宿主应用直接集成。
 - **`crates/haro-mem-cli`**：开箱即用的 `haro` 命令行工具（`remember`、`remember-structured`、`recall`、`update`、`forget`、`compact`、`stats`、`sync`、`export-feedback`）。
 - **`crates/haro-mem-bench`**：官方 LoCoMo / LongMemEval-S 及对比 **BM25 词法 RAG** / **稠密向量 RAG** / **朴素无缓存 LLM 扫描** 的全套评测套件。
 
@@ -236,7 +236,7 @@ haro sync
 
 `crates/haro-mem-ffi` **零 HTTP / 零 TLS / 零 Tokio 依赖**，通过 Cargo feature 与内置 `[profile.mobile]` 档位自由控制 SQLite 链接方式与体积：
 
-- **iOS arm64 链接系统 SQLite（`--profile mobile --no-default-features`）**：**`529 KB`** Mach-O 动态库（IPA 压缩增量约 **`263 KB`**），仅链接 `/usr/lib/libsqlite3.dylib` 与 `/usr/lib/libSystem.B.dylib`；
+- **iOS arm64 链接系统 SQLite（`--profile mobile --no-default-features`）**：**`886 KiB`** 剥离符号 Mach-O 动态库（IPA gzip 压缩增量约 **`475 KiB`**），仅链接 `/usr/lib/libsqlite3.dylib` 与 `/usr/lib/libSystem.B.dylib`；
 - **预编译 XCFramework**：直接从 [GitHub Releases](https://github.com/harlliu/HaroMemory/releases) 下载 `HaroMemoryFFI-<tag>.xcframework.zip`（含 `aarch64-apple-ios` + `aarch64-apple-ios-sim` 双架构与 `haro_mem_ffi.swift` 绑定）；
 - **Android（Kotlin）**：通过 `cargo-ndk` 编译 `arm64-v8a`，并用 `llama.cpp` Vulkan、Android AICore 或 `OkHttp` 实现 `FfiLlmBackend`。
 
@@ -247,7 +247,7 @@ haro sync
 # 安装 iOS 编译目标（一次性）
 rustup target add aarch64-apple-ios
 
-# 复现 529 KB iOS arm64 动态库（链接系统 libsqlite3）
+# 复现 886 KiB 剥离符号 iOS arm64 动态库（链接系统 libsqlite3）
 cargo rustc --profile mobile --target aarch64-apple-ios \
   -p haro-mem-ffi --no-default-features --lib --crate-type=cdylib -- -C link-arg=-lsqlite3
 
